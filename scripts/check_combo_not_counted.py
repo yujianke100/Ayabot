@@ -109,9 +109,12 @@ def main() -> int:
         rows, _total = srv._export_all_blocking(db, "", "", "all", "", 0, 3000)
         late = [r for r in rows if r.get("gift_name") == "辣条"]
         total_num = sum(int(r.get("gift_num") or 0) for r in late)
-        ok("辣条只出现一行（连击行被合并/排除）", len(late) == 1,
-           [r.get("gift_name") for r in rows])
-        ok("辣条数量合计 3", total_num == 3, total_num)
+        # 这一条的**目的**是「连击汇总副本不许出现在导出里」，不是「必须并成一行」。
+        # 以前写成 `len(late) == 1`，而当时那 3 行能并成 1 行本身就是 bug
+        # （没有 batch_combo_id 也被合并，跨天会丢时间）—— 断言把 bug 写成了预期。
+        ok("导出里没有 0 件的连击副本行",
+           all(int(r.get("gift_num") or 0) > 0 for r in late), late)
+        ok("辣条数量合计 3（连击行没被算进来）", total_num == 3, total_num)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

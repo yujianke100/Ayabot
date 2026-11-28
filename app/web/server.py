@@ -950,6 +950,51 @@ def _day_bounds(date_from: str = "", date_to: str = "") -> tuple[int | None, int
     return lo, hi
 
 
+def _dates_to_ranges(dates: list[str]) -> list[tuple[int, int]] | None:
+    """把一串 `YYYY-MM-DD` 合并成若干**连续**的 ts 闭区间。
+
+    导出页支持多选日期（用户可以只勾 1 号和 5 号）。以前前端把选中的日期
+    取 min/max 当成一个区间发给后端，于是「只选两天」会导出中间所有天
+    —— 用户看到的数据比他要的多，而且完全没有提示。
+
+    这里把日期排序后合并连续段：`[06-01, 06-02, 06-05]` → 两个区间。
+    返回 None 表示这串日期里一个合法的都没有（调用方按「不限」处理）。
+    用 ts 区间而不是 `ayabot_date(ts) IN (...)`：后者是逐行 Python 回调，
+    20 万行要 0.6s，而 ts 区间能走索引。
+    """
+    import datetime as _dt
+
+    parsed: list[tuple[_dt.date, int, int]] = []
+    seen: set[_dt.date] = set()
+    for raw in dates or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        try:
+            lo, hi = _day_bounds(text, text)
+            day = _dt.date.fromisoformat(text[:10])
+        except ValueError:
+            continue          # 格式不对的日期跳过，不要整份导出失败
+        if lo is None or hi is None or day in seen:
+            continue
+        seen.add(day)
+        parsed.append((day, lo, hi))
+    if not parsed:
+        return None
+    parsed.sort(key=lambda x: x[0])
+    ranges: list[tuple[int, int]] = []
+    cur_lo, cur_hi, cur_day = parsed[0][1], parsed[0][2], parsed[0][0]
+    for day, lo, hi in parsed[1:]:
+        if (day - cur_day).days == 1:
+            cur_hi = hi
+            cur_day = day
+            continue
+        ranges.append((cur_lo, cur_hi))
+        cur_lo, cur_hi, cur_day = lo, hi, day
+    ranges.append((cur_lo, cur_hi))
+    return ranges
+
+
 def _connect(db_path: str | Path) -> sqlite3.Connection:
     """统一建连接：注册按配置时区算日期/月份的 SQL 函数。
 
@@ -4522,62 +4567,72 @@ def _room_ranking_blocking(room_id: str, rStart: str, rEnd: str, rType: str) -> 
     if not db_path.exists():
         return {"ranking": []}
     conn = _connect(db_path)
-    cur = conn.cursor()
-
-    where_clauses = ["1=1"]
-    params: list[Any] = []
-
-    # 日期过滤换算成 ts 区间：按配置时区算，而且能用 ts 索引
-    # （直接写 ayabot_date(ts) 是逐行回调 Python，20 万行 0.6s vs 6ms）
     try:
-        lo, hi = _day_bounds(rStart, rEnd)
-    except ValueError:
-        return JSONResponse({"error": "日期格式不对，应为 YYYY-MM-DD"}, status_code=400)
-    if lo is not None:
-        where_clauses.append("ts >= ?")
-        params.append(lo)
-    if hi is not None:
-        where_clauses.append("ts <= ?")
-        params.append(hi)
+        cur = conn.cursor()
 
-    if rType == "gift":
-        where_clauses.append("is_blind_box = 0")
-    elif rType == "blindbox":
-        where_clauses.append("is_blind_box = 1")
+        where_clauses = ["1=1"]
+        params: list[Any] = []
 
-    where_sql = " AND ".join(where_clauses)
-    if where_clauses:
-        where_sql += " AND event_type = 'SEND_GIFT'"
-    else:
-        where_sql = "event_type = 'SEND_GIFT'"
+        # 日期过滤换算成 ts 区间：按配置时区算，而且能用 ts 索引
+        # （直接写 ayabot_date(ts) 是逐行回调 Python，20 万行 0.6s vs 6ms）
+        try:
+            lo, hi = _day_bounds(rStart, rEnd)
+        except ValueError:
+            return JSONResponse({"error": "日期格式不对，应为 YYYY-MM-DD"}, status_code=400)
+        if lo is not None:
+            where_clauses.append("ts >= ?")
+            params.append(lo)
+        if hi is not None:
+            where_clauses.append("ts <= ?")
+            params.append(hi)
 
-    cur.execute(f"""
-        SELECT uid, uname,
-               COUNT(1) as cnt,
-               -- 「条」和「件」是两个不同的数：一次连送 20 个是 1 条 20 件。
-               -- 两个接口（这里和 /api/external/ranking）以前都把模糊的名字 `count`
-               -- 用在不同的口径上（这里条数、那里件数），第三方 overlay 同时接两个
-               -- 接口时会看到「榜上 86，详情 436」。现在显式各给一个字段。
-               COALESCE(SUM(gift_num), 0) as gift_num_total,
-               ROUND(SUM(CASE WHEN is_blind_box=1 THEN CAST(actual_value AS REAL) / 10.0 ELSE CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS REAL) / 1000.0 END), 2) as total,
-               ROUND(SUM(CAST(profit_value AS REAL) / 10.0), 2) as total_profit
-        FROM gift_events WHERE {where_sql}
-        GROUP BY uid ORDER BY total DESC LIMIT 50
-    """, params)
-    rows = cur.fetchall()
-    conn.close()
+        if rType == "gift":
+            where_clauses.append("is_blind_box = 0")
+        elif rType == "blindbox":
+            where_clauses.append("is_blind_box = 1")
 
-    ranking = [
-        # count 以前是写死的 0，对外调用方（overlay/脚本）拿到的条数永远是 0。
-        # 现在 `count` = 事件条数（本接口的历史口径），另给 `event_count`（同义）
-        # 和 `gift_count`（件数，= 各次连送数量之和）把两种口径写清楚。
-        {"uid": r[0], "uname": r[1], "count": int(r[2] or 0),
-         "event_count": int(r[2] or 0), "gift_count": int(r[3] or 0),
-         "total": r[4] or 0, "total_profit": r[5] or 0}
-        for r in rows
-    ]
-    return {"ranking": ranking}
+        where_sql = " AND ".join(where_clauses)
+        if where_clauses:
+            where_sql += " AND event_type = 'SEND_GIFT'"
+        else:
+            where_sql = "event_type = 'SEND_GIFT'"
 
+        cur.execute(f"""
+            SELECT uid, uname,
+                   COUNT(1) as cnt,
+                   -- 「条」和「件」是两个不同的数：一次连送 20 个是 1 条 20 件。
+                   -- 两个接口（这里和 /api/external/ranking）以前都把模糊的名字 `count`
+                   -- 用在不同的口径上（这里条数、那里件数），第三方 overlay 同时接两个
+                   -- 接口时会看到「榜上 86，详情 436」。现在显式各给一个字段。
+                   COALESCE(SUM(gift_num), 0) as gift_num_total,
+                   ROUND(SUM(CASE WHEN is_blind_box=1 THEN CAST(actual_value AS REAL) / 10.0 ELSE CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS REAL) / 1000.0 END), 2) as total,
+                   ROUND(SUM(CAST(profit_value AS REAL) / 10.0), 2) as total_profit
+            FROM gift_events WHERE {where_sql}
+            GROUP BY uid ORDER BY total DESC LIMIT 50
+        """, params)
+        rows = cur.fetchall()
+        conn.close()
+
+        ranking = [
+            # count 以前是写死的 0，对外调用方（overlay/脚本）拿到的条数永远是 0。
+            # 现在 `count` = 事件条数（本接口的历史口径），另给 `event_count`（同义）
+            # 和 `gift_count`（件数，= 各次连送数量之和）把两种口径写清楚。
+            {"uid": r[0], "uname": r[1], "count": int(r[2] or 0),
+             "event_count": int(r[2] or 0), "gift_count": int(r[3] or 0),
+             "total": r[4] or 0, "total_profit": r[5] or 0}
+            for r in rows
+        ]
+        return {"ranking": ranking}
+
+
+    finally:
+        # 查询中途抛异常也要关连接：Windows 上被 sqlite 打开的库文件
+        # **不允许删除/替换**；overlay 这类高频轮询接口一旦持续报错，
+        # 泄漏的句柄会把进程的文件句柄耗光。
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 @app.get("/api/rooms/{room_id}/ranking")
 async def api_room_ranking(room_id: str, rStart: str = "", rEnd: str = "", rType: str = "all"):
@@ -4600,6 +4655,7 @@ async def api_room_user_gifts(room_id: str, uid: int = 0, date: str = "", gift_t
     if not db_path.exists() or not uid or not date:
         return []
 
+    conn = None
     try:
         conn = _connect(db_path)
         cur = conn.cursor()
@@ -4653,8 +4709,10 @@ async def api_room_user_gifts(room_id: str, uid: int = 0, date: str = "", gift_t
                 gift_icon = gift_info.get("img_basic", "") or gift_info.get("webp", "") or ""
 
             # 合并 key：batch_combo_id（短时间相同礼物合并）
+            # 同 _export_all_blocking：没有 batch_combo_id 就不合并（用行 id 兜底），
+            # 否则同一天送的两次同款礼物会变成一行。
             batch_key = raw.get("batch_combo_id") or ""
-            merge_key = (batch_key, r[2])
+            merge_key = (batch_key or f"id:{r[7]}", r[2])
 
             if merge_key in merged:
                 merged[merge_key]["gift_num"] += r[3]
@@ -4672,8 +4730,17 @@ async def api_room_user_gifts(room_id: str, uid: int = 0, date: str = "", gift_t
 
         results = list(merged.values())
         return results
-    except Exception:
-        return []
+    except Exception as exc:  # noqa: BLE001
+        # 以前是裸 `except: return []` —— 查库失败（库损坏 / 权限 / 锁超时）和
+        # 「这一天真的没有送礼」在界面上完全一样，用户只会说「统计没了」。
+        logger.warning("room %s user_gifts failed: %s", room_id, exc, exc_info=True)
+        return JSONResponse({"error": f"读取礼物明细失败：{exc}"}, status_code=500)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @app.get("/api/rooms/{room_id}/guards")
@@ -4704,6 +4771,7 @@ async def api_room_user_dates(room_id: str, uid: int = 0):
     if not db_path.exists() or not uid:
         return []
 
+    conn = None
     try:
         conn = _connect(db_path)
         cur = conn.cursor()
@@ -4712,10 +4780,20 @@ async def api_room_user_dates(room_id: str, uid: int = 0):
             (uid,),
         )
         dates = [r[0] for r in cur.fetchall()]
-        conn.close()
         return dates
-    except Exception:
-        return []
+    except Exception as exc:  # noqa: BLE001
+        # 静默返回 [] 会让日历变成「这个月一条记录都没有」，而真实原因是查库失败
+        logger.warning("room %s user_dates failed: %s", room_id, exc, exc_info=True)
+        return JSONResponse({"error": f"读取有数据的日期失败：{exc}"}, status_code=500)
+    finally:
+        # **查询失败也要关连接**。以前 `conn.close()` 写在成功路径上，
+        # 失败时连接泄漏 —— 而 Windows 上被 sqlite 打开的文件**不允删除/替换**，
+        # 于是「库坏了想换一个」时用户会看到 WinError 32（另一个程序正在使用）。
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _all_dates_blocking(db_path: Path) -> list[str]:
@@ -4748,9 +4826,10 @@ async def api_room_all_dates(room_id: str):
         return []
     try:
         return await asyncio.to_thread(_all_dates_blocking, db_path)
-    except Exception:  # noqa: BLE001
-        logger.warning("room %s all_dates failed", room_id, exc_info=True)
-        return []
+    except Exception as exc:  # noqa: BLE001
+        # 和上面两个同理：日历里「全灰」和「查询失败」必须能区分开
+        logger.warning("room %s all_dates failed: %s", room_id, exc, exc_info=True)
+        return JSONResponse({"error": f"读取日期列表失败：{exc}"}, status_code=500)
 
 
 def _export_all_blocking(
@@ -4761,6 +4840,7 @@ def _export_all_blocking(
     sort: str,
     uid: int,
     max_rows: int = _EXPORT_MAX_ROWS,
+    dates: list[str] | None = None,
 ) -> tuple[list, int]:
     """导出明细的**同步**实现：全表扫描 + 逐行 json.loads + 合并排序。
 
@@ -4779,17 +4859,27 @@ def _export_all_blocking(
         conditions = ["event_type = 'SEND_GIFT'"]
         params: list = []
 
-        # 日期过滤换算成 ts 区间（配置时区 + 走索引）；格式不对就当没有过滤
-        try:
-            lo, hi = _day_bounds(date_from, date_to)
-        except ValueError:
-            lo = hi = None
-        if lo is not None:
-            conditions.append("ts >= ?")
-            params.append(lo)
-        if hi is not None:
-            conditions.append("ts <= ?")
-            params.append(hi)
+        # 日期过滤换算成 ts 区间（配置时区 + 走索引）；格式不对就当没有过滤。
+        # `dates` 优先：导出页支持多选**不相邻**的日期，取 min/max 会把中间的
+        # 日子一起导出来（用户只勾 1 号和 5 号，却拿到 1、2、3、5 号四天的数据）。
+        ranges = _dates_to_ranges(dates) if dates else None
+        if ranges:
+            ors = []
+            for lo, hi in ranges:
+                ors.append("(ts >= ? AND ts <= ?)")
+                params.extend([lo, hi])
+            conditions.append("(" + " OR ".join(ors) + ")")
+        else:
+            try:
+                lo, hi = _day_bounds(date_from, date_to)
+            except ValueError:
+                lo = hi = None
+            if lo is not None:
+                conditions.append("ts >= ?")
+                params.append(lo)
+            if hi is not None:
+                conditions.append("ts <= ?")
+                params.append(hi)
         if gift_type == "gift":
             conditions.append("is_blind_box = 0")
         elif gift_type == "blindbox":
@@ -4810,7 +4900,6 @@ def _export_all_blocking(
             ORDER BY ts ASC
         """, params)
         rows = cur.fetchall()
-        conn.close()
 
         import json as _json
         merged: dict[tuple, dict] = {}
@@ -4841,8 +4930,18 @@ def _export_all_blocking(
                 gift_info = raw.get("gift_info", {}) or {}
                 gift_icon = gift_info.get("img_basic", "") or gift_info.get("webp", "") or ""
 
+            # 只有**真有 batch_combo_id**（旧协议连击分片）才合并。
+            #
+            # `batch_combo_id` 只存在于旧协议 SEND_GIFT：录播 XML 导入没有它
+            # （danmaku_xml 的 payload 不写），SEND_GIFT_V2（protobuf）也没有它。
+            # 以前空值直接当 key 用，于是 merge key 退化成 `(uid, "", gift_name)` ——
+            # **同一个用户送的同一件礼物，不管隔多少天全部并成一行**，
+            # 时间戳留最早那条：3 天各送 1 个辣条，导出显示「06-01 辣条 x3」。
+            # 用户以为所有送礼都在那天，而且「明细导出」根本不是明细。
+            # （界面上还有个「合并相同礼物」开关，那是用户手动勾的；这里是强制的。）
+            # 用行 id 兜底 = 一条事件一行，不做任何隐式合并。
             batch_key = raw.get("batch_combo_id") or ""
-            merge_key = (r[0], batch_key, r[2])  # (uid, batch_combo_id, gift_name)
+            merge_key = (r[0], batch_key or f"id:{r[7]}", r[2])
 
             if merge_key in merged:
                 merged[merge_key]["gift_num"] += r[3]
@@ -4888,6 +4987,7 @@ async def api_room_export_all(
     gift_type: str = "all",
     sort: str = "ts",
     uid: int = 0,
+    dates: str = "",
 ):
     """
     导出指定房间在日期范围内的送礼明细（聚合排序版）。
@@ -4898,6 +4998,8 @@ async def api_room_export_all(
         gift_type: all|gift|blindbox
         sort: ts|uname|value — 按时间/用户名/价值排序
         uid: 指定用户 UID（0=所有人）
+        dates: 逗号分隔的日期列表（**优先于 date_from/date_to**）。
+               导出页支持多选不相邻的日期，取 min/max 会把中间的日子一起导出来。
     """
     db_path = _room_db_path(room_id)
     if not db_path.exists():
@@ -4906,7 +5008,8 @@ async def api_room_export_all(
     try:
         # 丢到线程里跑：数据库连接必须在线程内创建（sqlite 绑定创建它的线程）
         rows, total = await asyncio.to_thread(
-            _export_all_blocking, db_path, date_from, date_to, gift_type, sort, uid)
+            _export_all_blocking, db_path, date_from, date_to, gift_type, sort, uid,
+            _EXPORT_MAX_ROWS, [d for d in dates.split(",") if d.strip()] if dates else None)
         resp = JSONResponse(rows)
         # 响应体保持裸数组（旧前端不用改），截断信息走响应头
         resp.headers["X-Ayabot-Total-Rows"] = str(total)
@@ -5431,6 +5534,7 @@ async def api_room_delete_old(room_id: str, request: Request):
 
 def _clean_orphan_monthly_stats(db_path: Path) -> None:
     """删除已无 gift_events 数据的月度汇总行."""
+    conn = None
     try:
         conn = _connect(db_path)
         cur = conn.cursor()
@@ -5439,9 +5543,15 @@ def _clean_orphan_monthly_stats(db_path: Path) -> None:
         cur.execute("DELETE FROM monthly_gift_stats WHERE month NOT IN "
             "(SELECT DISTINCT month FROM gift_events WHERE event_type = 'SEND_GIFT')")
         conn.commit()
-        conn.close()
-    except Exception:
+    except Exception:  # noqa: BLE001
         pass
+    finally:
+        # 失败路径也要关：Windows 上泄漏的 sqlite 句柄会锁住库文件
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 # ══════════════════════════════════════════════════════════════
@@ -5568,198 +5678,208 @@ def _external_user_stats_blocking(db_path: Path, uid, period) -> dict:
     start_ts, end_ts = tzutil.period_range(period)
 
     conn = _connect(db_path)
-    conn.row_factory = sqlite3.Row
-
-    # 通用礼物统计（含盲盒）- 普通礼物的价值从 raw_json.total_coin 提取
-    gift_rows = conn.execute(
-        """
-        SELECT
-            COUNT(1) as total_events,
-            COALESCE(SUM(gift_num), 0) as total_gift_count,
-            COALESCE(SUM(CASE WHEN is_blind_box=0 THEN CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS INTEGER) / 100 ELSE actual_value END), 0) as total_value
-        FROM gift_events
-        WHERE uid = ? AND ts >= ? AND ts <= ? AND event_type = 'SEND_GIFT'
-        """,
-        (uid, start_ts, end_ts),
-    ).fetchone()
-
-    # 盲盒统计
-    blind_rows = conn.execute(
-        """
-        SELECT
-            COALESCE(SUM(gift_num), 0) as blind_count,
-            COALESCE(SUM(blind_box_cost), 0) as blind_cost,
-            COALESCE(SUM(actual_value), 0) as blind_actual,
-            COALESCE(SUM(profit_value), 0) as blind_profit
-        FROM gift_events
-        WHERE uid = ? AND ts >= ? AND ts <= ? AND is_blind_box = 1
-          AND event_type = 'SEND_GIFT'
-        """,
-        (uid, start_ts, end_ts),
-    ).fetchone()
-
-    # 按礼物名称分组统计（普通礼物从 raw_json 提取 total_coin 作为价值，gift_info.img_basic 作为图标）
-    gift_detail_rows = conn.execute(
-        """
-        SELECT g.gift_name,
-               COALESCE(SUM(g.gift_num), 0) as total_num,
-               COALESCE(SUM(CAST(CASE WHEN json_valid(g.raw_json) THEN json_extract(g.raw_json, '$.total_coin') END AS INTEGER)), 0) / 100 as total_value,
-               COALESCE(
-                   (SELECT CASE WHEN json_valid(sub.raw_json) THEN json_extract(sub.raw_json, '$.gift_info.img_basic') END
-                    FROM gift_events sub
-                    WHERE sub.uid = g.uid AND sub.gift_name = g.gift_name
-                      AND sub.is_blind_box = 0 AND sub.ts >= ? AND sub.ts <= ?
-                      AND CASE WHEN json_valid(sub.raw_json) THEN json_extract(sub.raw_json, '$.gift_info.img_basic') END IS NOT NULL
-                      AND CASE WHEN json_valid(sub.raw_json) THEN json_extract(sub.raw_json, '$.gift_info.img_basic') END != ''
-                    ORDER BY sub.ts DESC LIMIT 1),
-               ''
-               ) as gift_icon
-        FROM gift_events g
-        WHERE g.uid = ? AND g.ts >= ? AND g.ts <= ? AND g.is_blind_box = 0
-          AND g.event_type = 'SEND_GIFT'
-        GROUP BY g.gift_name
-        ORDER BY total_num DESC
-        """,
-        (start_ts, end_ts, uid, start_ts, end_ts),
-    ).fetchall()
-
-    # 盲盒明细（从 raw_json 提取盲盒名称）
-    blind_detail_rows = conn.execute(
-        """
-        SELECT
-            CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.blind_gift.original_gift_name') END as box_name,
-            CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.blind_gift.gift_name') END as box_gift_name,
-            gift_name as item_name,
-            COALESCE(SUM(gift_num), 0) as total_num,
-            COALESCE(SUM(blind_box_cost), 0) as total_cost,
-            COALESCE(SUM(profit_value), 0) as total_profit,
-            COALESCE(
-                (SELECT CASE WHEN json_valid(sub2.raw_json) THEN json_extract(sub2.raw_json, '$.gift_info.img_basic') END
-                 FROM gift_events sub2
-                 WHERE sub2.uid = g.uid AND sub2.gift_name = g.gift_name
-                   AND sub2.is_blind_box = 1 AND sub2.ts >= ? AND sub2.ts <= ?
-                   AND CASE WHEN json_valid(sub2.raw_json) THEN json_extract(sub2.raw_json, '$.gift_info.img_basic') END IS NOT NULL
-                   AND CASE WHEN json_valid(sub2.raw_json) THEN json_extract(sub2.raw_json, '$.gift_info.img_basic') END != ''
-                 ORDER BY sub2.ts DESC LIMIT 1),
-                ''
-            ) as item_icon
-        FROM gift_events g
-        WHERE g.uid = ? AND g.ts >= ? AND g.ts <= ? AND g.is_blind_box = 1
-          AND g.event_type = 'SEND_GIFT'
-        GROUP BY box_name, item_name
-        ORDER BY box_name, total_num DESC
-        """,
-        (start_ts, end_ts, uid, start_ts, end_ts),
-    ).fetchall()
-
-    # 弹幕数统计
-    danmaku_count = 0
     try:
-        dm_row = conn.execute(
-            "SELECT COUNT(*) as cnt FROM danmaku_log WHERE uid = ? AND ts >= ? AND ts <= ?",
+        conn.row_factory = sqlite3.Row
+
+        # 通用礼物统计（含盲盒）- 普通礼物的价值从 raw_json.total_coin 提取
+        gift_rows = conn.execute(
+            """
+            SELECT
+                COUNT(1) as total_events,
+                COALESCE(SUM(gift_num), 0) as total_gift_count,
+                COALESCE(SUM(CASE WHEN is_blind_box=0 THEN CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS INTEGER) / 100 ELSE actual_value END), 0) as total_value
+            FROM gift_events
+            WHERE uid = ? AND ts >= ? AND ts <= ? AND event_type = 'SEND_GIFT'
+            """,
             (uid, start_ts, end_ts),
         ).fetchone()
-        if dm_row:
-            danmaku_count = int(dm_row["cnt"])
-    except Exception:
-        pass  # danmaku_log 表可能不存在
 
-    # 获取用户信息（uname + avatar + guard_level）
-    user_row = conn.execute(
-        """
-        SELECT uname,
-               COALESCE(
-                   CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.base.face') END,
-                   CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.face') END,
+        # 盲盒统计
+        blind_rows = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(gift_num), 0) as blind_count,
+                COALESCE(SUM(blind_box_cost), 0) as blind_cost,
+                COALESCE(SUM(actual_value), 0) as blind_actual,
+                COALESCE(SUM(profit_value), 0) as blind_profit
+            FROM gift_events
+            WHERE uid = ? AND ts >= ? AND ts <= ? AND is_blind_box = 1
+              AND event_type = 'SEND_GIFT'
+            """,
+            (uid, start_ts, end_ts),
+        ).fetchone()
+
+        # 按礼物名称分组统计（普通礼物从 raw_json 提取 total_coin 作为价值，gift_info.img_basic 作为图标）
+        gift_detail_rows = conn.execute(
+            """
+            SELECT g.gift_name,
+                   COALESCE(SUM(g.gift_num), 0) as total_num,
+                   COALESCE(SUM(CAST(CASE WHEN json_valid(g.raw_json) THEN json_extract(g.raw_json, '$.total_coin') END AS INTEGER)), 0) / 100 as total_value,
+                   COALESCE(
+                       (SELECT CASE WHEN json_valid(sub.raw_json) THEN json_extract(sub.raw_json, '$.gift_info.img_basic') END
+                        FROM gift_events sub
+                        WHERE sub.uid = g.uid AND sub.gift_name = g.gift_name
+                          AND sub.is_blind_box = 0 AND sub.ts >= ? AND sub.ts <= ?
+                          AND CASE WHEN json_valid(sub.raw_json) THEN json_extract(sub.raw_json, '$.gift_info.img_basic') END IS NOT NULL
+                          AND CASE WHEN json_valid(sub.raw_json) THEN json_extract(sub.raw_json, '$.gift_info.img_basic') END != ''
+                        ORDER BY sub.ts DESC LIMIT 1),
                    ''
-               ) as avatar,
-               COALESCE(
-                   CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END,
-                   CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.medal.guard_level') END,
-                   0
-               ) as guard_level
-        FROM gift_events WHERE uid = ? AND raw_json IS NOT NULL AND raw_json != ''
-        ORDER BY
-            CASE
-                WHEN CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END IS NOT NULL AND CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END > 0 THEN 0
-                WHEN CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.medal.guard_level') END IS NOT NULL AND CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.medal.guard_level') END > 0 THEN 1
-                ELSE 2
-            END,
-            ts DESC
-        LIMIT 1
-        """,
-        (uid,),
-    ).fetchone()
+                   ) as gift_icon
+            FROM gift_events g
+            WHERE g.uid = ? AND g.ts >= ? AND g.ts <= ? AND g.is_blind_box = 0
+              AND g.event_type = 'SEND_GIFT'
+            GROUP BY g.gift_name
+            ORDER BY total_num DESC
+            """,
+            (start_ts, end_ts, uid, start_ts, end_ts),
+        ).fetchall()
 
-    conn.close()
+        # 盲盒明细（从 raw_json 提取盲盒名称）
+        blind_detail_rows = conn.execute(
+            """
+            SELECT
+                CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.blind_gift.original_gift_name') END as box_name,
+                CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.blind_gift.gift_name') END as box_gift_name,
+                gift_name as item_name,
+                COALESCE(SUM(gift_num), 0) as total_num,
+                COALESCE(SUM(blind_box_cost), 0) as total_cost,
+                COALESCE(SUM(profit_value), 0) as total_profit,
+                COALESCE(
+                    (SELECT CASE WHEN json_valid(sub2.raw_json) THEN json_extract(sub2.raw_json, '$.gift_info.img_basic') END
+                     FROM gift_events sub2
+                     WHERE sub2.uid = g.uid AND sub2.gift_name = g.gift_name
+                       AND sub2.is_blind_box = 1 AND sub2.ts >= ? AND sub2.ts <= ?
+                       AND CASE WHEN json_valid(sub2.raw_json) THEN json_extract(sub2.raw_json, '$.gift_info.img_basic') END IS NOT NULL
+                       AND CASE WHEN json_valid(sub2.raw_json) THEN json_extract(sub2.raw_json, '$.gift_info.img_basic') END != ''
+                     ORDER BY sub2.ts DESC LIMIT 1),
+                    ''
+                ) as item_icon
+            FROM gift_events g
+            WHERE g.uid = ? AND g.ts >= ? AND g.ts <= ? AND g.is_blind_box = 1
+              AND g.event_type = 'SEND_GIFT'
+            GROUP BY box_name, item_name
+            ORDER BY box_name, total_num DESC
+            """,
+            (start_ts, end_ts, uid, start_ts, end_ts),
+        ).fetchall()
 
-    uname = user_row["uname"] if user_row else f"UID:{uid}"
-    avatar = user_row["avatar"] if user_row and user_row["avatar"] else ""
-    guard_level = int(user_row["guard_level"]) if user_row and user_row["guard_level"] else 0
+        # 弹幕数统计
+        danmaku_count = 0
+        try:
+            dm_row = conn.execute(
+                "SELECT COUNT(*) as cnt FROM danmaku_log WHERE uid = ? AND ts >= ? AND ts <= ?",
+                (uid, start_ts, end_ts),
+            ).fetchone()
+            if dm_row:
+                danmaku_count = int(dm_row["cnt"])
+        except Exception:
+            pass  # danmaku_log 表可能不存在
 
-    # DB 存储单位是 电池（金瓜子÷100），直接使用
-    def _to_battery(v: int) -> int:
-        return int(v)
+        # 获取用户信息（uname + avatar + guard_level）
+        user_row = conn.execute(
+            """
+            SELECT uname,
+                   COALESCE(
+                       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.base.face') END,
+                       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.face') END,
+                       ''
+                   ) as avatar,
+                   COALESCE(
+                       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END,
+                       CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.medal.guard_level') END,
+                       0
+                   ) as guard_level
+            FROM gift_events WHERE uid = ? AND raw_json IS NOT NULL AND raw_json != ''
+            ORDER BY
+                CASE
+                    WHEN CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END IS NOT NULL AND CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END > 0 THEN 0
+                    WHEN CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.medal.guard_level') END IS NOT NULL AND CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.medal.guard_level') END > 0 THEN 1
+                    ELSE 2
+                END,
+                ts DESC
+            LIMIT 1
+            """,
+            (uid,),
+        ).fetchone()
 
-    # 构建礼物名称明细
-    gift_details = []
-    for r in gift_detail_rows:
-        gift_details.append({
-            "name": r["gift_name"],
-            "count": int(r["total_num"]),
-            "value": _to_battery(r["total_value"]),
-            "icon": r["gift_icon"] or "",
-        })
+        conn.close()
 
-    blind_details = []
-    box_groups: dict[str, dict] = {}
-    for r in blind_detail_rows:
-        box_name = r["box_name"] or "未知盲盒"
-        if box_name not in box_groups:
-            box_groups[box_name] = {"items": [], "total_count": 0, "total_cost": 0, "total_profit": 0}
-        g = box_groups[box_name]
-        g["items"].append({
-            "name": r["item_name"],
-            "count": int(r["total_num"]),
-            "cost": _to_battery(r["total_cost"]),
-            "profit": _to_battery(r["total_profit"]),
-            "icon": r["item_icon"] or "",
-        })
-        g["total_count"] += int(r["total_num"])
-        g["total_cost"] += int(r["total_cost"])
-        g["total_profit"] += int(r["total_profit"])
-    for box_name, g in box_groups.items():
-        blind_details.append({
-            "box_name": box_name,
-            "count": g["total_count"],
-            "cost": g["total_cost"],
-            "profit": g["total_profit"],
-            "items": g["items"],
-        })
+        uname = user_row["uname"] if user_row else f"UID:{uid}"
+        avatar = user_row["avatar"] if user_row and user_row["avatar"] else ""
+        guard_level = int(user_row["guard_level"]) if user_row and user_row["guard_level"] else 0
 
-    return {
-        "ok": True,
-        "uid": uid,
-        "uname": uname,
-        "avatar": avatar,
-        "guard_level": guard_level,
-        "period": period,
-        "danmaku_count": danmaku_count,
-        "gift": {
-            "total_events": int(gift_rows["total_events"]),
-            "total_gift_count": int(gift_rows["total_gift_count"]),
-            "total_value": _to_battery(gift_rows["total_value"]),
-            "details": gift_details,
-        },
-        "blindbox": {
-            "count": int(blind_rows["blind_count"]),
-            "cost": _to_battery(blind_rows["blind_cost"]),
-            "actual": _to_battery(blind_rows["blind_actual"]),
-            "profit": _to_battery(blind_rows["blind_profit"]),
-            "details": blind_details,
-        },
-    }
+        # DB 存储单位是 电池（金瓜子÷100），直接使用
+        def _to_battery(v: int) -> int:
+            return int(v)
 
+        # 构建礼物名称明细
+        gift_details = []
+        for r in gift_detail_rows:
+            gift_details.append({
+                "name": r["gift_name"],
+                "count": int(r["total_num"]),
+                "value": _to_battery(r["total_value"]),
+                "icon": r["gift_icon"] or "",
+            })
+
+        blind_details = []
+        box_groups: dict[str, dict] = {}
+        for r in blind_detail_rows:
+            box_name = r["box_name"] or "未知盲盒"
+            if box_name not in box_groups:
+                box_groups[box_name] = {"items": [], "total_count": 0, "total_cost": 0, "total_profit": 0}
+            g = box_groups[box_name]
+            g["items"].append({
+                "name": r["item_name"],
+                "count": int(r["total_num"]),
+                "cost": _to_battery(r["total_cost"]),
+                "profit": _to_battery(r["total_profit"]),
+                "icon": r["item_icon"] or "",
+            })
+            g["total_count"] += int(r["total_num"])
+            g["total_cost"] += int(r["total_cost"])
+            g["total_profit"] += int(r["total_profit"])
+        for box_name, g in box_groups.items():
+            blind_details.append({
+                "box_name": box_name,
+                "count": g["total_count"],
+                "cost": g["total_cost"],
+                "profit": g["total_profit"],
+                "items": g["items"],
+            })
+
+        return {
+            "ok": True,
+            "uid": uid,
+            "uname": uname,
+            "avatar": avatar,
+            "guard_level": guard_level,
+            "period": period,
+            "danmaku_count": danmaku_count,
+            "gift": {
+                "total_events": int(gift_rows["total_events"]),
+                "total_gift_count": int(gift_rows["total_gift_count"]),
+                "total_value": _to_battery(gift_rows["total_value"]),
+                "details": gift_details,
+            },
+            "blindbox": {
+                "count": int(blind_rows["blind_count"]),
+                "cost": _to_battery(blind_rows["blind_cost"]),
+                "actual": _to_battery(blind_rows["blind_actual"]),
+                "profit": _to_battery(blind_rows["blind_profit"]),
+                "details": blind_details,
+            },
+        }
+
+
+    finally:
+        # 查询中途抛异常也要关连接：Windows 上被 sqlite 打开的库文件
+        # **不允许删除/替换**；overlay 这类高频轮询接口一旦持续报错，
+        # 泄漏的句柄会把进程的文件句柄耗光。
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 @app.get("/api/external/user_stats")
 async def api_external_user_stats(
@@ -5900,58 +6020,68 @@ def _external_ranking_blocking(db_path: Path, period, gift_type, limit) -> dict:
     limit = min(max(limit, 1), 100)
 
     conn = _connect(db_path)
-    cur = conn.cursor()
+    try:
+        cur = conn.cursor()
 
-    where = "ts >= ? AND ts <= ? AND event_type = 'SEND_GIFT'"
-    params: list = [start_ts, end_ts]
-    if gift_type == "gift":
-        where += " AND is_blind_box = 0"
-    elif gift_type == "blindbox":
-        where += " AND is_blind_box = 1"
+        where = "ts >= ? AND ts <= ? AND event_type = 'SEND_GIFT'"
+        params: list = [start_ts, end_ts]
+        if gift_type == "gift":
+            where += " AND is_blind_box = 0"
+        elif gift_type == "blindbox":
+            where += " AND is_blind_box = 1"
 
-    cur.execute(f"""
-        SELECT uid, uname,
-               COUNT(1) as event_count,
-               COALESCE(SUM(gift_num), 0) as total_count,
-               COALESCE(SUM(
-                   CASE WHEN is_blind_box = 0
-                        THEN CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS INTEGER) / 100
-                        ELSE actual_value
-                   END), 0) as total_value,
-               COALESCE(SUM(profit_value), 0) as total_profit
-        FROM gift_events
-        WHERE {where}
-        GROUP BY uid
-        ORDER BY total_value DESC
-        LIMIT ?
-    """, params + [limit])
-    rows = cur.fetchall()
-    conn.close()
+        cur.execute(f"""
+            SELECT uid, uname,
+                   COUNT(1) as event_count,
+                   COALESCE(SUM(gift_num), 0) as total_count,
+                   COALESCE(SUM(
+                       CASE WHEN is_blind_box = 0
+                            THEN CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS INTEGER) / 100
+                            ELSE actual_value
+                       END), 0) as total_value,
+                   COALESCE(SUM(profit_value), 0) as total_profit
+            FROM gift_events
+            WHERE {where}
+            GROUP BY uid
+            ORDER BY total_value DESC
+            LIMIT ?
+        """, params + [limit])
+        rows = cur.fetchall()
+        conn.close()
 
-    ranking = []
-    for r in rows:
-        battery = int(r[4])
-        profit_battery = int(r[5])
-        ranking.append({
-            "uid": int(r[0]),
-            "uname": str(r[1]),
-            # `count` 历史上是**件数**（SUM(gift_num)），和 /api/rooms/{id}/ranking
-            # 的「条数」不是一回事。老字段含义保持不变（第三方 overlay 在用），
-            # 另给 event_count（条）和 gift_count（件，= count）把口径写清楚。
-            "count": int(r[3]),          # 件数（SUM(gift_num)）—— 老字段，含义不变
-            "event_count": int(r[2]),    # 条数（COUNT(1)）
-            "gift_count": int(r[3]),     # 件数，和 count 同值，名字写清楚
-            # 单位与 /api/external/user_stats 保持一致：**电池**
-            # （金瓜子 ÷100 = 电池；盲盒 actual_value 本身就是电池）。
-            # 曾误改成「元」，导致两个外部接口差 10 倍 —— 这是对外契约，不能再动。
-            "value": battery,
-            "profit": profit_battery,
-            # 顺手把元也算好，省得调用方自己除（新增字段，不改变上面两个的含义）
-            "value_yuan": round(battery / 10.0, 2),
-            "profit_yuan": round(profit_battery / 10.0, 2),
-        })
-    return {"ok": True, "ranking": ranking, "total": len(ranking)}
+        ranking = []
+        for r in rows:
+            battery = int(r[4])
+            profit_battery = int(r[5])
+            ranking.append({
+                "uid": int(r[0]),
+                "uname": str(r[1]),
+                # `count` 历史上是**件数**（SUM(gift_num)），和 /api/rooms/{id}/ranking
+                # 的「条数」不是一回事。老字段含义保持不变（第三方 overlay 在用），
+                # 另给 event_count（条）和 gift_count（件，= count）把口径写清楚。
+                "count": int(r[3]),          # 件数（SUM(gift_num)）—— 老字段，含义不变
+                "event_count": int(r[2]),    # 条数（COUNT(1)）
+                "gift_count": int(r[3]),     # 件数，和 count 同值，名字写清楚
+                # 单位与 /api/external/user_stats 保持一致：**电池**
+                # （金瓜子 ÷100 = 电池；盲盒 actual_value 本身就是电池）。
+                # 曾误改成「元」，导致两个外部接口差 10 倍 —— 这是对外契约，不能再动。
+                "value": battery,
+                "profit": profit_battery,
+                # 顺手把元也算好，省得调用方自己除（新增字段，不改变上面两个的含义）
+                "value_yuan": round(battery / 10.0, 2),
+                "profit_yuan": round(profit_battery / 10.0, 2),
+            })
+        return {"ok": True, "ranking": ranking, "total": len(ranking)}
 
+
+    finally:
+        # 查询中途抛异常也要关连接：Windows 上被 sqlite 打开的库文件
+        # **不允许删除/替换**；overlay 这类高频轮询接口一旦持续报错，
+        # 泄漏的句柄会把进程的文件句柄耗光。
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 @app.get("/api/external/ranking")
 async def api_external_ranking(
@@ -5998,40 +6128,50 @@ def _external_room_stats_blocking(db_path: Path, period) -> dict:
     start_ts, end_ts = tzutil.period_range(period)
 
     conn = _connect(db_path)
-    conn.row_factory = sqlite3.Row
+    try:
+        conn.row_factory = sqlite3.Row
 
-    # 总览
-    overview = conn.execute("""
-        SELECT
-            COUNT(DISTINCT uid) as total_users,
-            COUNT(1) as total_events,
-            COALESCE(SUM(gift_num), 0) as total_gifts,
-            COALESCE(SUM(CASE WHEN is_blind_box=0 THEN CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS INTEGER) / 100 ELSE actual_value END), 0) as total_value,
-            COALESCE(SUM(CASE WHEN is_blind_box=1 THEN 1 ELSE 0 END), 0) as blind_users,
-            COALESCE(SUM(CASE WHEN is_blind_box=1 THEN gift_num ELSE 0 END), 0) as blind_count,
-            COALESCE(SUM(CASE WHEN is_blind_box=1 THEN blind_box_cost ELSE 0 END), 0) as blind_cost,
-            COALESCE(SUM(CASE WHEN is_blind_box=1 THEN profit_value ELSE 0 END), 0) as blind_profit
-        FROM gift_events
-        WHERE ts >= ? AND ts <= ? AND event_type = 'SEND_GIFT'
-    """, (start_ts, end_ts)).fetchone()
+        # 总览
+        overview = conn.execute("""
+            SELECT
+                COUNT(DISTINCT uid) as total_users,
+                COUNT(1) as total_events,
+                COALESCE(SUM(gift_num), 0) as total_gifts,
+                COALESCE(SUM(CASE WHEN is_blind_box=0 THEN CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS INTEGER) / 100 ELSE actual_value END), 0) as total_value,
+                COALESCE(SUM(CASE WHEN is_blind_box=1 THEN 1 ELSE 0 END), 0) as blind_users,
+                COALESCE(SUM(CASE WHEN is_blind_box=1 THEN gift_num ELSE 0 END), 0) as blind_count,
+                COALESCE(SUM(CASE WHEN is_blind_box=1 THEN blind_box_cost ELSE 0 END), 0) as blind_cost,
+                COALESCE(SUM(CASE WHEN is_blind_box=1 THEN profit_value ELSE 0 END), 0) as blind_profit
+            FROM gift_events
+            WHERE ts >= ? AND ts <= ? AND event_type = 'SEND_GIFT'
+        """, (start_ts, end_ts)).fetchone()
 
-    conn.close()
+        conn.close()
 
-    return {
-        "ok": True,
-        "period": period,
-        "overview": {
-            "total_users": int(overview["total_users"]),
-            "total_events": int(overview["total_events"]),
-            "total_gifts": int(overview["total_gifts"]),
-            "total_value": int(overview["total_value"]),
-            "blind_users": int(overview["blind_users"]),
-            "blind_count": int(overview["blind_count"]),
-            "blind_cost": int(overview["blind_cost"]),
-            "blind_profit": int(overview["blind_profit"]),
-        },
-    }
+        return {
+            "ok": True,
+            "period": period,
+            "overview": {
+                "total_users": int(overview["total_users"]),
+                "total_events": int(overview["total_events"]),
+                "total_gifts": int(overview["total_gifts"]),
+                "total_value": int(overview["total_value"]),
+                "blind_users": int(overview["blind_users"]),
+                "blind_count": int(overview["blind_count"]),
+                "blind_cost": int(overview["blind_cost"]),
+                "blind_profit": int(overview["blind_profit"]),
+            },
+        }
 
+
+    finally:
+        # 查询中途抛异常也要关连接：Windows 上被 sqlite 打开的库文件
+        # **不允许删除/替换**；overlay 这类高频轮询接口一旦持续报错，
+        # 泄漏的句柄会把进程的文件句柄耗光。
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 @app.get("/api/external/room_stats")
 async def api_external_room_stats(
@@ -9811,21 +9951,36 @@ createApp({
                 // （731baa4 修的是同一类现象的另一处：进页面没加载日期 → 全月灰色）。
                 try {
                     const res = await fetch(`/api/rooms/${roomId}/all_dates`);
-                    if (!res.ok) return;
+                    if (!res.ok) {
+                        // 以前这里直接 return：日程表全灰，用户以为「这个月没数据」
+                        errExport.value = '读取有数据的日期失败：' + (await res.text()).slice(0, 80);
+                        return;
+                    }
                     const arr = await res.json();
+                    if (!Array.isArray(arr)) {
+                        errExport.value = '读取有数据的日期失败：' + JSON.stringify(arr).slice(0, 80);
+                        return;
+                    }
                     eAllUserDates.value = arr;
                     exportDatesSet.value = new Set(arr);
-                } catch(e) { /* ignore */ }
+                } catch(e) { errExport.value = '读取有数据的日期失败：' + e.message; }
                 return;
             }
 
             try {
                 const res = await fetch(`/api/rooms/${roomId}/user_dates?uid=${eUid.value}`);
-                if (!res.ok) return;
+                if (!res.ok) {
+                    errExport.value = '读取该用户有数据的日期失败：' + (await res.text()).slice(0, 80);
+                    return;
+                }
                 const arr = await res.json();
+                if (!Array.isArray(arr)) {
+                    errExport.value = '读取该用户有数据的日期失败：' + JSON.stringify(arr).slice(0, 80);
+                    return;
+                }
                 exportDates.value = arr;
                 exportDatesSet.value = new Set(arr);
-            } catch(e) { /* ignore */ }
+            } catch(e) { errExport.value = '读取该用户有数据的日期失败：' + e.message; }
         }
         function onModeChange() {
             showCalendar.value = false;
@@ -9901,6 +10056,8 @@ createApp({
                 }
                 try {
                     const params = new URLSearchParams({ gift_type: eType.value, sort: eSort.value });
+                    // 多选日期必须原样传过去：取 min/max 会把中间没选的日子一起导出
+                    if (sel.length > 1) params.set('dates', sel.join(','));
                     if (dateFrom) params.set('date_from', dateFrom);
                     if (dateTo) params.set('date_to', dateTo);
                     const res = await fetch(`/api/rooms/${roomId}/export_all?${params}`);
@@ -9949,6 +10106,7 @@ createApp({
             }
             try {
                 const params = new URLSearchParams({ gift_type: eType.value, sort: eSort.value, uid: eUid.value });
+                if (sel2.length > 1) params.set('dates', sel2.join(','));
                 if (dateFrom2) params.set('date_from', dateFrom2);
                 if (dateTo2) params.set('date_to', dateTo2);
                 const res = await fetch(`/api/rooms/${roomId}/export_all?${params}`);
