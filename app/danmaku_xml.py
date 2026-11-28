@@ -472,7 +472,12 @@ def build_plan(
     for rec in parsed.guards:
         unit = GUARD_UNIT_PRICE.get(rec.level, 0)
         months = rec.months
-        start_time = rec.ts * 1000
+        # `start_time` 必须是**秒**（全项目去重键是 `(uid, start_time)`，
+        # 实时链路写的是 B站 guard_info.start_time，也是秒）。
+        # 以前这里是 `rec.ts * 1000` —— 毫秒。于是「先实时记录、后导入同一场录播」
+        # 会在 guard_events 里留下两行，大航海的数量和价值都翻倍。
+        # rec.ts 本身就是绝对秒，直接用；raw 里有真实值时才覆盖（那也是秒）。
+        start_time = rec.ts
         if rec.raw:
             raw_price = _safe_int(rec.raw.get("price"))
             raw_num = _safe_int(rec.raw.get("num"))
@@ -480,7 +485,10 @@ def build_plan(
                 unit = raw_price
             if raw_num > 0:
                 months = raw_num
-            start_time = _safe_int(rec.raw.get("start_time")) or start_time
+            raw_start = _safe_int(rec.raw.get("start_time"))
+            if raw_start > 0:
+                # 少数录播工具写毫秒：统一成秒，绝不让两种单位进同一个唯一索引
+                start_time = raw_start // 1000 if raw_start >= 10 ** 11 else raw_start
         price_coin = unit * months
         guard_value_coin += price_coin
         plan.guards.append(dict(

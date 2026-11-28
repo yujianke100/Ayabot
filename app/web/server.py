@@ -4554,6 +4554,11 @@ def _room_ranking_blocking(room_id: str, rStart: str, rEnd: str, rType: str) -> 
     cur.execute(f"""
         SELECT uid, uname,
                COUNT(1) as cnt,
+               -- 「条」和「件」是两个不同的数：一次连送 20 个是 1 条 20 件。
+               -- 两个接口（这里和 /api/external/ranking）以前都把模糊的名字 `count`
+               -- 用在不同的口径上（这里条数、那里件数），第三方 overlay 同时接两个
+               -- 接口时会看到「榜上 86，详情 436」。现在显式各给一个字段。
+               COALESCE(SUM(gift_num), 0) as gift_num_total,
                ROUND(SUM(CASE WHEN is_blind_box=1 THEN CAST(actual_value AS REAL) / 10.0 ELSE CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS REAL) / 1000.0 END), 2) as total,
                ROUND(SUM(CAST(profit_value AS REAL) / 10.0), 2) as total_profit
         FROM gift_events WHERE {where_sql}
@@ -4563,9 +4568,12 @@ def _room_ranking_blocking(room_id: str, rStart: str, rEnd: str, rType: str) -> 
     conn.close()
 
     ranking = [
-        # count 以前是写死的 0，对外调用方（overlay/脚本）拿到的条数永远是 0
+        # count 以前是写死的 0，对外调用方（overlay/脚本）拿到的条数永远是 0。
+        # 现在 `count` = 事件条数（本接口的历史口径），另给 `event_count`（同义）
+        # 和 `gift_count`（件数，= 各次连送数量之和）把两种口径写清楚。
         {"uid": r[0], "uname": r[1], "count": int(r[2] or 0),
-         "total": r[3] or 0, "total_profit": r[4] or 0}
+         "event_count": int(r[2] or 0), "gift_count": int(r[3] or 0),
+         "total": r[4] or 0, "total_profit": r[5] or 0}
         for r in rows
     ]
     return {"ranking": ranking}
@@ -5903,6 +5911,7 @@ def _external_ranking_blocking(db_path: Path, period, gift_type, limit) -> dict:
 
     cur.execute(f"""
         SELECT uid, uname,
+               COUNT(1) as event_count,
                COALESCE(SUM(gift_num), 0) as total_count,
                COALESCE(SUM(
                    CASE WHEN is_blind_box = 0
@@ -5921,12 +5930,17 @@ def _external_ranking_blocking(db_path: Path, period, gift_type, limit) -> dict:
 
     ranking = []
     for r in rows:
-        battery = int(r[3])
-        profit_battery = int(r[4])
+        battery = int(r[4])
+        profit_battery = int(r[5])
         ranking.append({
             "uid": int(r[0]),
             "uname": str(r[1]),
-            "count": int(r[2]),
+            # `count` 历史上是**件数**（SUM(gift_num)），和 /api/rooms/{id}/ranking
+            # 的「条数」不是一回事。老字段含义保持不变（第三方 overlay 在用），
+            # 另给 event_count（条）和 gift_count（件，= count）把口径写清楚。
+            "count": int(r[3]),          # 件数（SUM(gift_num)）—— 老字段，含义不变
+            "event_count": int(r[2]),    # 条数（COUNT(1)）
+            "gift_count": int(r[3]),     # 件数，和 count 同值，名字写清楚
             # 单位与 /api/external/user_stats 保持一致：**电池**
             # （金瓜子 ÷100 = 电池；盲盒 actual_value 本身就是电池）。
             # 曾误改成「元」，导致两个外部接口差 10 倍 —— 这是对外契约，不能再动。

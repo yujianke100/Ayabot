@@ -60,6 +60,13 @@ def _date_range_where(date_from: str = "", date_to: str = "") -> tuple[str, list
     return " WHERE " + " AND ".join(clauses), params
 
 
+#: 已经跑过「上舰 start_time 单位迁移」的库（绝对路径）。
+#: `StatsStore` 是**每个请求**都可能新建一个的（`api_room_guards` 就是这样），
+#: 而迁移里的 `WHERE start_time >= ?` 走不了索引 → 每次构造都全表扫一遍
+#: guard_events。用这张表保证同一个库在一个进程里只扫一次。
+_GUARD_UNIT_MIGRATED: set[str] = set()
+
+
 class StatsStore:
     """统计存储。
 
@@ -253,6 +260,82 @@ class StatsStore:
             "CREATE INDEX IF NOT EXISTS idx_gift_events_uid_ts ON gift_events(uid, ts)")
         if added:
             self._conn.commit()
+        self._maybe_fix_guard_start_time_unit()
+
+    def _maybe_fix_guard_start_time_unit(self) -> None:
+        """同一个库在一个进程里只跑一次单位迁移（见 `_GUARD_UNIT_MIGRATED`）。"""
+        try:
+            key = str(Path(self._db_path).resolve())
+        except Exception:  # noqa: BLE001
+            key = str(self._db_path)
+        if key in _GUARD_UNIT_MIGRATED:
+            return
+        # **只有真的完成才登记**：迁移碰到写锁（机器人正在写）会失败，
+        # 登记了就不再重试，坏数据永远留着。失败时留空，下次构造再试一次。
+        if self._fix_guard_start_time_unit():
+            _GUARD_UNIT_MIGRATED.add(key)
+
+    def _fix_guard_start_time_unit(self) -> dict[str, int]:
+        """把历史上写成**毫秒**的上舰 `start_time` 迁移成秒。
+
+        以前录播 XML 导入用的是 `rec.ts * 1000`，而实时链路用 B站 的秒值。
+        两次记录同一场直播时：(uid, 毫秒) 和 (uid, 秒) 是两行 → 大航海页面
+        的数量、价值、舰长/提督/总督计数全部翻倍，而且**没有任何报错**。
+
+        迁移规则（幂等，每轮启动跑一次也没副作用）：
+          1. 找出 `start_time >= 10**11` 的行；
+          2. 折算成秒后如果**没有**同 (uid, 秒) 的行，直接就地改写成秒；
+          3. 如果有（= 实时那条），保留价值更高的那条（实付价修正过的更准），
+             删掉另一条。
+        整个过程在写事务里，失败就整段回滚，不会留下半截状态。
+        返回 True = 已完成（含「本来就没有要改的」）；False = 这次没做成，可以重试。
+        """
+        result = {"updated": 0, "merged": 0}
+        try:
+            rows = self._conn.execute(
+                "SELECT id, uid, start_time, value, price_coin FROM guard_events "
+                "WHERE start_time >= ?", (10 ** 11,)).fetchall()
+        except Exception:  # noqa: BLE001
+            # 老库可能还没有这张表 → 视为「无事可做」，不必重试
+            return True
+        if not rows:
+            return True
+        try:
+            if self._conn.in_transaction:
+                self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            for row_id, uid, start_ms, value, price_coin in rows:
+                sec = int(start_ms) // 1000
+                exist = self._conn.execute(
+                    "SELECT id, value, price_coin FROM guard_events "
+                    "WHERE uid = ? AND start_time = ? AND id <> ?",
+                    (uid, sec, row_id)).fetchone()
+                if exist is None:
+                    self._conn.execute(
+                        "UPDATE guard_events SET start_time = ? WHERE id = ?", (sec, row_id))
+                    result["updated"] += 1
+                    continue
+                other_id, other_value, other_price = exist
+                # 保留价值更高的那条（USER_TOAST 的实付价会修正 GUARD_BUY 的原价）
+                keep_other = (int(other_value or 0), int(other_price or 0)) >= (
+                    int(value or 0), int(price_coin or 0))
+                drop_id = row_id if keep_other else other_id
+                self._conn.execute("DELETE FROM guard_events WHERE id = ?", (drop_id,))
+                if not keep_other:
+                    self._conn.execute(
+                        "UPDATE guard_events SET start_time = ? WHERE id = ?", (sec, row_id))
+                result["merged"] += 1
+            self._conn.commit()
+            logger.info("上舰 start_time 单位迁移完成：改写 %d 条、合并重复 %d 条",
+                        result["updated"], result["merged"])
+        except Exception as exc:  # noqa: BLE001
+            try:
+                self._conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning("上舰 start_time 迁移失败（保留原数据，下次再试）：%s", exc)
+            return False
+        return True
 
     @staticmethod
     def month_of_ts(ts: int) -> str:
@@ -723,6 +806,28 @@ class StatsStore:
 
     # ── 大航海（上舰） ──────────────────────────────────────
 
+    @staticmethod
+    def normalize_guard_start_time(start_time: int) -> int:
+        """把上舰 `start_time` 统一成**秒**。
+
+        `guard_events` 的唯一键是 `(uid, start_time)`，而 B站 给的是秒
+        （实测 `guard_info.start_time = 1792218866`）。历史上录播 XML 导入
+        写过错成毫秒的值（`rec.ts * 1000`），于是「实时记过 + 再导入录播」
+        会让同一次上舰变成两行，大航海的数量/价值都翻倍。
+
+        在存储这一层做归一：任何调用方传毫秒都会被纠正，旧数据由
+        `_fix_guard_start_time_unit()` 迁移。
+        """
+        try:
+            st = int(start_time or 0)
+        except (TypeError, ValueError):
+            return 0
+        # 秒级时间戳在 2001–2286 年之间是 10**9 ~ 10**10；
+        # 乘以 1000 之后必然 >= 10**11。用这个界线判断不会误伤。
+        if st >= 10 ** 11:
+            return st // 1000
+        return st
+
     def record_guard_event(
         self,
         *,
@@ -745,6 +850,7 @@ class StatsStore:
         B站 同一次开通会推 GUARD_BUY（原价）与 USER_TOAST_MSG*（实付价），
         先到先存，后到的实付价会把金额纠正过来。
         """
+        start_time = self.normalize_guard_start_time(start_time)
         cur = self._conn.execute(
             """
             INSERT INTO guard_events (
