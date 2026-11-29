@@ -156,6 +156,10 @@ class LiveRobot:
         self._unknown_gift_like: set[str] = set()
         # 后台任务异常退出后自动重启的次数（进心跳，便于排查"机器人不说话"）
         self._bg_restarts = 0
+        #: 最后一次重建后台任务的时刻。`_bg_restarts` 是累计值，只靠它
+        #: WebUI 会把「五天前崩过一次」也一直挂着黄条 —— 和累计的
+        #: `_dropped_no_uid` 同一类问题：**报警要看现在还在发生吗**。
+        self._last_bg_restart_ts = 0.0
         # 每个任务的重建时间戳（限流用），以及已放弃重建的任务名
         self._bg_restart_hist: dict[str, list[float]] = {}
         self._bg_dead: list[str] = []
@@ -296,6 +300,12 @@ class LiveRobot:
             "gift_seen": getattr(self, "_gift_seen", 0),
             "gift_recorded": getattr(self, "_gift_recorded", 0),
             "gift_dropped_decode": getattr(self, "_dropped_gift_decode", 0),
+            # 距离最后一次解码失败多少秒（-1 = 从没失败）。累计值只用于显示：
+            # 「五天前有一条 V2 解不开」不该让红条挂一整周（和 no_uid 同一类）。
+            "gift_decode_fail_age_seconds": (
+                int(time.time() - self._last_gift_decode_fail_ts)
+                if getattr(self, "_last_gift_decode_fail_ts", 0) else -1
+            ),
             "gift_dropped_dup": getattr(self, "_dropped_gift_dup", 0),
             "gift_dropped_no_uname": getattr(self, "_dropped_gift_no_uname", 0),
             # 近期收到的事件类型（Top 12）：排查「收不到礼物」时第一时间看这个
@@ -305,8 +315,22 @@ class LiveRobot:
             "unknown_gift_events": sorted(getattr(self, "_unknown_gift_like", set())),
             # 后台任务异常退出被自动重建的次数：非 0 说明曾经「活着但不说话」
             "bg_restarts": getattr(self, "_bg_restarts", 0),
+            # 距离最后一次重建多少秒（-1 = 从没重建过）。界面按「最近还在重建吗」决定
+            # 要不要挂提示，累计值只用来显示次数。
+            "bg_restart_age_seconds": (
+                int(time.time() - self._last_bg_restart_ts)
+                if getattr(self, "_last_bg_restart_ts", 0) else -1
+            ),
             # 已放弃重建的任务（必现故障）：非空说明某项功能已彻底停摆
             "bg_dead": list(getattr(self, "_bg_dead", [])),
+            # 「查直播间状态」连续失败次数 / 距离最后一次失败多少秒（-1 = 从没失败）。
+            # 查不到状态 == 不知道该不该连弹幕 == 整场直播可能什么都不会统计，
+            # 而它和「主播没开播」在 `_is_room_live()` 里都表现为 False。
+            "live_check_fail_count": getattr(self, "_live_check_fail_count", 0),
+            "live_check_fail_age_seconds": (
+                int(time.time() - self._last_live_check_fail_ts)
+                if getattr(self, "_last_live_check_fail_ts", 0) else -1
+            ),
             "credential_status": (
                 self.auth.load_status().get("status") if self.auth is not None else "ok"
             ),
@@ -503,6 +527,7 @@ class LiveRobot:
             hist.append(now)
             self._bg_restart_hist[factory_name] = hist
             self._bg_restarts += 1
+            self._last_bg_restart_ts = time.time()
             self.logger.error(
                 "后台任务 %s 异常退出：%r — 自动重建（第 %s 次）",
                 factory_name, exc, self._bg_restarts,
@@ -719,12 +744,29 @@ class LiveRobot:
         self.store.close()
 
     async def _is_room_live(self) -> bool:
+        """查直播间是否在播。
+
+        失败时**必须记一笔**。以前这里 `except: return False` —— 和「主播没开播」
+        完全无法区分：B站 接口 5xx / 风控 -352 / DNS 抖动时，机器人会认为自己
+        「不该连弹幕」，于是整场直播一个礼物都不统计、关键词一句都不回，
+        而日志里只有一行 warning，界面上什么都看不出来。
+        现在把失败次数和最后一次失败时刻写进心跳，WebUI 能明确说
+        「查不到直播间状态，可能因此没连上弹幕」。
+        """
         try:
             info = await self.live_room.get_room_play_info()
         except Exception as exc:  # noqa: BLE001
-            self.logger.warning("poll room status failed: %s", exc)
+            self._live_check_fail_count = getattr(self, "_live_check_fail_count", 0) + 1
+            self._last_live_check_fail_ts = time.time()
+            self.logger.warning(
+                "poll room status failed (%s 次): %s",
+                self._live_check_fail_count, exc,
+            )
             return False
 
+        # 查成功了就把计数清掉；`_last_live_check_fail_ts` 保留，界面靠「多久之前失败过」
+        # 判断现在还要不要提示。
+        self._live_check_fail_count = 0
         return _extract_live_status(info)
 
     def _guarded(self, handler):
@@ -1243,6 +1285,7 @@ class LiveRobot:
                     flat["raw"], "SEND_GIFT", gift_name_fallback=flat["gift_name"])
                 return
             self._dropped_gift_decode += 1
+            self._last_gift_decode_fail_ts = time.time()
             if not self._gift_decode_sample:
                 self._gift_decode_sample = json.dumps(
                     inner, ensure_ascii=False)[:120] if inner is not None else ""
@@ -1260,6 +1303,7 @@ class LiveRobot:
         payloads = decode_send_gift_v2(pb)
         if not payloads:
             self._dropped_gift_decode += 1
+            self._last_gift_decode_fail_ts = time.time()
             if not self._gift_decode_sample:
                 self._gift_decode_sample = str(pb)[:120]
             # 每 60 秒最多吵一次；但计数每次都加 —— WebUI 靠计数判断「解码坏了」
@@ -2428,10 +2472,21 @@ def _to_chinese_num(text: str) -> str:
 
 
 def _extract_live_status(data: Any) -> bool:
+    """从 `get_room_play_info()` 的返回里判断「现在有直播在跑」。
+
+    `live_status` 有三种值：**0 = 未开播、1 = 直播中、2 = 轮播**。
+    以前只认 `== 1`，于是**轮播期间机器人认为房间没开播 → 不连弹幕**：
+    轮播房间照样能发弹幕、送礼物，用户看到的就是「开着机器人但一件礼物都不统计、
+    关键词也不回」。虚拟主播、音乐台、休息室的房间最容易撞上这个。
+    所以 `live_status` 认 1 和 2；通用的 `status` 字段仍然只认 1（它的语义不确定，
+    放宽会把「接口返回里恰好有 status: 2」错当成在播）。
+    """
     if isinstance(data, dict):
-        for key in ("live_status", "liveStatus", "status"):
-            if key in data and _safe_int(data[key]) == 1:
+        for key in ("live_status", "liveStatus"):
+            if key in data and _safe_int(data[key]) in (1, 2):
                 return True
+        if "status" in data and _safe_int(data["status"]) == 1:
+            return True
         for value in data.values():
             if _extract_live_status(value):
                 return True

@@ -3511,7 +3511,14 @@ async def api_list_rooms(request: Request):
         except (TypeError, ValueError):
             no_uid_age = -1
         no_uid_recent = no_uid > 0 and 0 <= no_uid_age < 900
-        if decode_fail or no_uid_recent or (seen > 0 and recorded == 0 and really_dropped):
+        # 解码失败也要看「最近还在失败吗」：只靠累计值的话，五天前一条 V2
+        # 解不开会让红条挂到进程重启为止（同一个累计值陷阱）。
+        try:
+            decode_age = int(hb.get("gift_decode_fail_age_seconds"))
+        except (TypeError, ValueError):
+            decode_age = -1
+        decode_recent = decode_fail > 0 and (decode_age < 0 or decode_age < 900)
+        if decode_recent or no_uid_recent or (seen > 0 and recorded == 0 and really_dropped):
             r["gift_issue"] = {
                 "seen": seen,
                 "recorded": recorded,
@@ -3543,19 +3550,45 @@ async def api_list_rooms(request: Request):
             silent = -1
         task_alive = hb.get("danmaku_task_alive")
         connected = hb.get("danmaku_connected")
+        # **没开播时本来就没有弹幕连接，那不是故障。**
+        # `danmaku_task_alive` 在「主播没开播」时必然为 False —— 以前不判
+        # `live` 就直接报 `task_dead`，于是**每一个没在直播的房间**都挂着
+        # 「收弹幕的后台任务已经停了，现在不会收到任何弹幕和礼物」的红条。
+        # 那是房间最常见的状态（一天里大部分时间），用户会因此学会无视所有横幅 ——
+        # 包括真正要紧的「凭证失效」和「写得进库失败」。
+        # 现在只在**确实在播**（live=True）时要求连接存在。
+        # live 缺失（老版本机器人写的心跳）时保持旧行为，宁可多报不要漏报。
+        live_now = hb.get("live")
         # hb_age 上面已经算过（None = 从没有过心跳文件）
         if r.get("status") == "running" and hb_age is not None and hb_age < 120:
-            if task_alive is False:
-                r["conn_issue"] = {"kind": "task_dead", "silent": silent}
-            elif silent >= _DANMAKU_SILENCE_HINT:
-                r["conn_issue"] = {"kind": "silent", "silent": silent,
-                                   "connected": bool(connected)}
-        # 后台任务被自动重建过：说明有东西反复崩，「偶尔不说话/不回复」的来源
+            if live_now is not False:
+                if task_alive is False:
+                    r["conn_issue"] = {"kind": "task_dead", "silent": silent}
+                elif silent >= _DANMAKU_SILENCE_HINT:
+                    r["conn_issue"] = {"kind": "silent", "silent": silent,
+                                       "connected": bool(connected)}
+        # 「查不到直播间状态」：和「没开播」在 `_is_room_live()` 里都返回 False，
+        # 但后果完全不同 —— 查不到就意味着不知道该不该连弹幕，可能整场都不统计。
+        try:
+            live_fail_age = int(hb.get("live_check_fail_age_seconds"))
+        except (TypeError, ValueError):
+            live_fail_age = -1
+        live_fail_count = int(hb.get("live_check_fail_count") or 0)
+        if live_fail_count > 0 and 0 <= live_fail_age < 900:
+            r["live_issue"] = {"count": live_fail_count, "age": live_fail_age}
+        # 后台任务被自动重建过：说明有东西反复崩，「偶尔不说话/不回复」的来源。
+        # **只在最近重建过时才报**：`bg_restarts` 是累计值，以前一直挂着黄条 ——
+        # 「五天前崩过一次」和「现在每 30 秒崩一次」在界面上长得一模一样，
+        # 结果就是用户学会无视所有横幅。累计次数仍然显示，但只作参考。
         try:
             restarts = int(hb.get("bg_restarts") or 0)
         except (TypeError, ValueError):
             restarts = 0
-        if restarts > 0:
+        try:
+            restart_age = int(hb.get("bg_restart_age_seconds"))
+        except (TypeError, ValueError):
+            restart_age = -1
+        if restarts > 0 and (restart_age < 0 or restart_age < 900):
             r["bg_restarts"] = restarts
         # 上次崩溃记录
         crash = _read_crash_info(rid)
@@ -3576,6 +3609,8 @@ async def api_list_rooms(request: Request):
             r["status_note"] = "运行中（等待重新登录）"
         elif r.get("status") == "running" and r.get("stale_heartbeat"):
             r["status_note"] = f"运行中但已 {r['stale_heartbeat']} 秒没有心跳（可能已经卡死）"
+        elif r.get("status") == "running" and r.get("live_issue"):
+            r["status_note"] = "运行中（查不到直播间状态）"
         elif r.get("status") == "running" and r.get("conn_issue"):
             r["status_note"] = "运行中（弹幕连接不正常）"
         elif r.get("status") == "running" and r.get("bg_dead"):
@@ -7088,6 +7123,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
             <div class="mt-1">
                 常见原因：被系统挂起、进程号被别的程序复用、或机器人内部卡死。
                 点下面的「重启」即可恢复；反复出现请把房间日志发给我。
+            </div>
+        </div>
+
+        <!-- 查不到直播间状态：和「没开播」在机器人那边都表现为 live=false，
+             但后果完全不同 —— 查不到就不知道要不要连弹幕，可能整场都不统计 -->
+        <div v-if="selectedRoom && selectedRoom.live_issue"
+             class="bg-red-50 border border-red-200 rounded-xl p-3 mb-4 text-xs text-red-800">
+            <div class="font-bold">⚠️ 查不到直播间状态</div>
+            <div class="mt-1">
+                已经连续失败 <strong>{{ selectedRoom.live_issue.count }}</strong> 次
+                <span v-if="selectedRoom.live_issue.age >= 0">，最近一次在 {{ selectedRoom.live_issue.age }} 秒前</span>。
+            </div>
+            <div class="mt-1">
+                机器人靠这个接口判断「有没有开播」，查不到就可能<strong>整场都不去连弹幕</strong> ——
+                表现是直播开着但礼物一件不统计、关键词也不回复。
+                常见原因：B站 接口临时故障/风控（-352）、本机网络或 DNS 异常。
+                一般会自己恢复；持续出现请把房间日志发给我。
             </div>
         </div>
 
