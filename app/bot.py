@@ -2564,9 +2564,16 @@ def _extract_gift_payload(event: dict[str, Any]) -> Optional[dict[str, Any]]:
     gift_num = _safe_int(payload.get("num") or payload.get("gift_num") or 1)
     event_type = str(data.get("cmd") or event.get("type") or "SEND_GIFT")
 
-    if uid <= 0:
-        return None
-
+    # 缺 uid **不能在这里静默 return None**。
+    #
+    # 这里是「匿名连接」唯一会被发现的位置：凭证失效时 B站 会把礼物事件的
+    # uid/uname 抹掉，`_warn_gift_without_uid()` 的唯一职责就是给这种情况
+    # 计数 + 写 auth_status 引导用户重新扫码。而以前这里直接 None →
+    # `_on_gift` 静默返回 → `_dropped_no_uid` 永远是 0 →
+    # `/api/rooms` 的 `gift_issue` 永远不成立 → **界面上一条提示都没有**，
+    # 用户只看到「关键词能触发、统计全是 0」。
+    # 现在把 uid=0 的 payload 照样交给 `_handle_gift_payload`，
+    # 由它统一走 `_warn_gift_without_uid` 并丢弃（只有那一处决定去留）。
     return {
         "uid": uid,
         "uname": uname,

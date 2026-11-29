@@ -93,8 +93,13 @@ def main() -> int:
 
     ev3 = {"type": "SEND_GIFT", "data": {"cmd": "SEND_GIFT", "data": {
         "giftName": "辣条", "num": 1}}}
-    ok("缺 uid 仍然返回 None（交给 _warn_gift_without_uid 分支）",
-       botmod._extract_gift_payload(ev3) is None)
+    # 以前这条断言写的是「缺 uid 返回 None，交给 _warn_gift_without_uid 分支」——
+    # 而**那个分支根本不会被调用**：`_on_gift` 拿 None 就直接 return 了。
+    # 于是匿名连接（凭证失效）既不计 `_dropped_no_uid`，也不写 auth_status，
+    # 界面上一条提示都没有。现在 uid=0 的 payload 必须照样吐出来。
+    got3 = botmod._extract_gift_payload(ev3)
+    ok("缺 uid 仍然返回 payload（由 _handle_gift_payload 统一丢弃并计数）",
+       got3 is not None and got3["uid"] == 0, got3 and got3["uid"])
 
     # ── 2. 真实 Bot 实例：计数与写入 ──
     print("[2] 计数器：收到 / 记上 / 解码失败 / 缺昵称 / 重复")
@@ -167,9 +172,16 @@ def main() -> int:
     # 注意：bot.py 的注释里引用过旧写法（"以前 `if uid <= 0 or not uname: return None`"），
     # 所以断言必须带行首缩进只匹配**可执行行**，否则会被注释骗成假失败。
     OLD_GUARD = chr(10) + "    if uid <= 0 or not uname:"
-    NEW_GUARD = chr(10) + "    if uid <= 0:" + chr(10) + "        return None"
-    ok("礼物解析里 return None 只由缺 uid 触发",
-       OLD_GUARD not in gift_extract and NEW_GUARD in gift_extract)
+    # 这条断言曾经要求「解析函数里保留 `if uid <= 0: return None`」，
+    # 而那个 return 正是匿名连接**永远不被发现**的原因（`_on_gift` 拿到 None
+    # 直接返回，`_warn_gift_without_uid` 一次都不会被调用）。现在要求相反：
+    # 解析函数**不能**因为 uid 缺失就返回 None。
+    UID_GUARD = chr(10) + "    if uid <= 0:"
+    ok("礼物解析不再因缺 uid 静默返回 None",
+       OLD_GUARD not in gift_extract and UID_GUARD not in gift_extract)
+    ok("缺 uid 由 _handle_gift_payload 统一丢弃（唯一决定点）",
+       "if uid <= 0:" + chr(10) + "            # 未登录" in BOT_SRC
+       or "self._warn_gift_without_uid(uname, gift_name)" in BOT_SRC)
     ok("昵称占位可读", "用户{uid}" in BOT_SRC)
     ok("写库结果参与计数", 'stat_result.get("ok", True)' in BOT_SRC)
     ok("心跳有 gift_seen", '"gift_seen":' in BOT_SRC)
