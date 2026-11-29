@@ -280,9 +280,22 @@ class AuthManager:
         return paths
 
     async def try_pick_up_new_credential(self) -> Optional[Credential]:
-        """磁盘凭证有变化且有效时返回新凭证，否则 None。
+        """磁盘凭证**真的变了**且有效时返回新凭证，否则 None。
 
         用于「运行中凭证失效 → 用户重新扫码 → 机器人自动恢复」的场景。
+
+        **「重新校验」不等于「换了凭证」** —— 这条曾经让每个运行中的房间
+        每 2 分钟把弹幕连接重建一次（实测用户日志里 221 次 hot-swapped、
+        间隔中位数正好 120 秒 = `_MAX_VALIDATE_AGE`）：
+
+          - `_MAX_VALIDATE_AGE` 的本意是「即使文件没变，也每 2 分钟确认一次还在线」；
+          - 但旧代码在重新校验通过后**照原样把同一份凭证 return 出去**；
+          - `_credential_watch_loop` 把「拿到了凭证」理解成「换登录了」→
+            `_swap_credential()` → `_restart_danmaku()`。
+
+        后果：直播间每次都被踢掉重连一次，断开那几秒里的礼物和弹幕直接丢，
+        而日志上写着「检测到重新登录」，看起来完全正常。这就是「统计比实际少」
+        最难查的一种 —— 连接是好的，只是每 2 分钟断一次。
         """
         # 刷新循环从磁盘采用过一份新凭证（共用账号的另一个房间刷的，或用户刚扫码）
         # 时，优先把它交出去 —— 那才是「新凭证真正生效」的入口
@@ -299,8 +312,12 @@ class AuthManager:
             return None
         if await self._is_valid(credential) is not True:
             return None
+        # 校验通过 → 记下时间和签名（避免每轮都打接口），但**只有值真的变了**
+        # 才算「新凭证」，否则什么都不做（见上面的 docstring）。
         self._last_signature = sig
         self._last_validated = time.time()
+        if _credential_fingerprint(credential) == _credential_fingerprint(self._current_credential):
+            return None
         return credential
 
     def mark_validated(self) -> None:

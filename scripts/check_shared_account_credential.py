@@ -341,7 +341,10 @@ async def s6_structural() -> None:
        "self._adopted_for_swap: Optional[Credential] = None" in src)
     ok("try_pick_up_new_credential 优先交出待交换凭证",
        "_adopted_for_swap is not None"
-       in src.split("async def try_pick_up_new_credential")[1][:400])
+       in src.split("async def try_pick_up_new_credential")[1].split("\n    def ")[0])
+    ok("重新校验通过但值没变时不许返回（每 2 分钟断线的根因）",
+       "_credential_fingerprint(credential) == _credential_fingerprint"
+       in src.split("async def try_pick_up_new_credential")[1].split("\n    def ")[0])
     ok("grace 是模块级 float", isinstance(A._REFRESH_GRACE_SECONDS, float))
     fp = src.split("def _credential_fingerprint")[1][:600]
     ok("指纹只看 sessdata + ac_time_value",

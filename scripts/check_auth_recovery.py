@@ -114,9 +114,22 @@ async def main() -> int:
     cred_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     auth3._last_validated = 0  # 强制立即校验
     pick2 = await auth3.try_pick_up_new_credential()
-    print("scenario3 after change pick:", bool(pick2))
-    if pick2 is None:
-        failures.append("凭证文件变化后应能拾取新凭证")
+    print("scenario3 mtime-only change pick:", bool(pick2))
+    # **只改 mtime 不算换凭证**：`_MAX_VALIDATE_AGE` 到点后每 2 分钟重新校验一次，
+    # 旧代码把「重新校验通过」也当成「换了凭证」→ 每个房间每 2 分钟重建弹幕连接
+    # （实测用户日志 221 次 hot-swapped、间隔中位数 120s）。下面这条以前断言反了。
+    if pick2 is not None:
+        failures.append("只改 mtime 时不应判为新凭证（否则每 2 分钟断一次线）")
+
+    # 真的换了值（模拟扫码拿到新凭证）→ 必须能拾取
+    data2 = dict(data)
+    data2["ac_time_value"] = str(data.get("ac_time_value", "")) + "-rescan"
+    cred_path.write_text(json.dumps(data2, indent=2), encoding="utf-8")
+    auth3._last_validated = 0
+    pick3 = await auth3.try_pick_up_new_credential()
+    print("scenario3 real change pick:", bool(pick3))
+    if pick3 is None:
+        failures.append("凭证内容真的变化后应能拾取新凭证（否则扫码后不生效）")
 
     # ── 场景 4: 礼物缺 uid → 判定凭证失效（「统计全是 0」的直接原因） ──
     import logging

@@ -24,6 +24,7 @@ except ImportError:
 from bilibili_api import Credential, live, user
 from bilibili_api.utils.danmaku import Danmaku
 
+from .auth import _credential_fingerprint
 from .config import AppConfig, HEARTBEAT_FILE, KeywordRule
 from .gift_v2 import decode_send_gift_v2
 from .storage import GiftEvent, StatsStore
@@ -761,7 +762,14 @@ class LiveRobot:
         （匿名视角），统计因此全是 0 → 用户重新扫码 → 这里只换了对象、
         连接还是旧会话 → **礼物依然没有 uid，统计依然是 0**。
         用户看到的是「重新登录了也没用，重启一下才行」。
+
+        **但值没变就绝不能重连**：重建连接会断开几秒，那期间的礼物/弹幕直接丢。
+        调用方（`_credential_watch_loop`）以前会把「重新校验了一次」也当成
+        「换了登录」，于是每个房间每 2 分钟断一次线（实测用户日志 221 次）。
+        这里再做一层防御：指纹没变就只更新引用，不重连。
         """
+        same = (_credential_fingerprint(getattr(self, "credential", None))
+                == _credential_fingerprint(credential))
         self.credential = credential
         try:
             self.live_room.credential = credential
@@ -778,7 +786,11 @@ class LiveRobot:
             # 每隔一个 interval 就把 needs_login 写回磁盘 —— 红条「修好又冒出来」。
             self.auth.update_credential(credential)
         self.logger.info("credential hot-swapped (re-login detected)")
-        # 重建连接：让新的凭证真正生效（旧连接可能还是匿名/过期会话）
+        # 重建连接：让新的凭证真正生效（旧连接可能还是匿名/过期会话）。
+        # 值没变就不重连 —— 重连会断开几秒，那期间的礼物/弹幕直接丢。
+        if same:
+            self.logger.info("凭证内容没有变化，跳过重连（避免每 2 分钟掉一次线）")
+            return
         if self._danmaku is not None or self._danmaku_task is not None:
             try:
                 await self._restart_danmaku()
