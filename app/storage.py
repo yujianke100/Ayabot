@@ -41,6 +41,24 @@ def _date_bounds(date_from: str = "", date_to: str = "") -> tuple[int | None, in
     return lo, hi
 
 
+def _ranges_where(ranges: list[tuple[int, int]] | None) -> tuple[str, list]:
+    """由**多个不连续**的 ts 闭区间生成 SQL 片段（`(ts>=? AND ts<=?) OR (...)`）。
+
+    为什么需要它：日期多选允许只勾 1 号和 5 号。以前前端把选中日期取
+    min/max 当单一区间发给后端，于是「只选两天」会连带处理中间所有天 ——
+    对导出是给了多余数据，对**清空弹幕**是删掉用户没选的日子。
+    用 ts 区间而不是 `ayabot_date(ts) IN (...)`：后者是逐行 Python 回调，
+    20 万行要 0.6s，区间比较能走索引。
+    """
+    if not ranges:
+        return "", []
+    ors, params = [], []
+    for lo, hi in ranges:
+        ors.append("(ts >= ? AND ts <= ?)")
+        params.extend([lo, hi])
+    return " WHERE (" + " OR ".join(ors) + ")", params
+
+
 def _date_range_where(date_from: str = "", date_to: str = "") -> tuple[str, list]:
     """生成 ` WHERE ts >= ? AND ts <= ?` 片段 + 参数。
 
@@ -682,10 +700,12 @@ class StatsStore:
         return [r[0] for r in rows if r[0]]
 
     def get_danmaku_log(self, limit: int = 50, offset: int = 0, date_from: str = "", date_to: str = "",
-                        asc: bool = True, cap: int = 1000) -> list[dict[str, int | str]]:
+                        asc: bool = True, cap: int = 1000,
+                        ranges: list[tuple[int, int]] | None = None) -> list[dict[str, int | str]]:
         # 日期过滤一律换算成 ts 区间：既按配置时区算，又能用上 ts 索引。
         # 不要在 SQL 里写 ayabot_date(ts) —— 那是逐行回调 Python，20 万行要 0.6s，而区间比较是 6ms。
-        where, params = _date_range_where(date_from, date_to)
+        # `ranges`（多选日期的非连续区间）优先于 date_from/date_to。
+        where, params = _ranges_where(ranges) if ranges else _date_range_where(date_from, date_to)
         order_dir = "ASC" if asc else "DESC"
         # SQLite 里负数 LIMIT = 不限（实测 LIMIT -1 返回全表），所以必须夹取。
         # `0` 不是「不限」也不是「0 条」，统一按「没指定」处理 → 默认 50。
@@ -713,13 +733,18 @@ class StatsStore:
             for r in rows
         ]
 
-    def get_danmaku_log_count(self, date_from: str = "", date_to: str = "") -> int:
-        where, params = _date_range_where(date_from, date_to)
+    def get_danmaku_log_count(self, date_from: str = "", date_to: str = "",
+                              ranges: list[tuple[int, int]] | None = None) -> int:
+        where, params = _ranges_where(ranges) if ranges else _date_range_where(date_from, date_to)
         row = self._conn.execute(f"SELECT COUNT(*) FROM danmaku_log{where}", params).fetchone()
         return int(row[0]) if row else 0
 
-    def clear_danmaku_log(self, date_from: str = "", date_to: str = "") -> int:
-        if date_from or date_to:
+    def clear_danmaku_log(self, date_from: str = "", date_to: str = "",
+                          ranges: list[tuple[int, int]] | None = None) -> int:
+        if ranges:
+            where, params = _ranges_where(ranges)
+            count = self._conn.execute(f"DELETE FROM danmaku_log{where}", params).rowcount
+        elif date_from or date_to:
             where, params = _date_range_where(date_from, date_to)
             count = self._conn.execute(f"DELETE FROM danmaku_log{where}", params).rowcount
         else:

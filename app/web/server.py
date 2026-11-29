@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import sys
 import time
@@ -948,6 +949,19 @@ def _day_bounds(date_from: str = "", date_to: str = "") -> tuple[int | None, int
     lo = tzutil.day_range(date_from)[0] if date_from else None
     hi = tzutil.day_range(date_to)[1] if date_to else None
     return lo, hi
+
+
+def _parse_dates_param(dates: str) -> list[tuple[int, int]] | None:
+    """`dates=2026-06-01,2026-06-05` → 若干 ts 闭区间（None = 没指定）。
+
+    **多选日期绝不能取 min/max**。只勾 1 号和 5 号时取 min/max 会连带处理
+    中间没勾的日子 —— 对导出是多给了数据，对「清空弹幕」是删掉用户没选的。
+    空串 / 全是非法日期 → None（调用方按「不限」处理，和以前一致）。
+    """
+    items = [x.strip() for x in str(dates or "").split(",") if x.strip()]
+    if not items:
+        return None
+    return _dates_to_ranges(items)
 
 
 def _dates_to_ranges(dates: list[str]) -> list[tuple[int, int]] | None:
@@ -1944,8 +1958,8 @@ async def api_delete_old(request: Request):
 
     try:
         # 删一整段历史 + 重算聚合是秒级的（大库更久），必须放线程里。
-        deleted = await asyncio.to_thread(_delete_old_legacy_blocking, before_ts, cut_month)
-        return {"deleted_events": deleted}
+        info = await asyncio.to_thread(_delete_old_legacy_blocking, before_ts, cut_month)
+        return info
     except FileNotFoundError as exc:
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:  # noqa: BLE001
@@ -1953,14 +1967,43 @@ async def api_delete_old(request: Request):
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
-def _delete_old_legacy_blocking(before_ts: int, cut_month: str) -> int:
-    """遗留接口 `/api/delete_old` 的同步实现（调用方必须 to_thread）。"""
+def _delete_old_legacy_blocking(before_ts: int, cut_month: str) -> dict:
+    """遗留接口 `/api/delete_old` 的同步实现（调用方必须 to_thread）。
+
+    **和房间版 `_delete_old_blocking` 对齐**：
+      - 删除前必须备份（以前这里没有 —— 而它是不可恢复的）；
+      - `guard_events` 要一起删（否则大航海页还留着几年的记录，看起来像没删干净）。
+    响应从 `{"deleted_events": n}` 扩成带明细的 dict，老字段名保留。
+    """
+    from app.storage import StatsStore  # noqa: PLC0415
+
     # 破坏性操作：禁止退化到「随便一个房间库」，否则会删错人的数据
     conn = _get_db(allow_room_fallback=False)
+    db_path = Path(_DB_PATH)
+
+    backup_path = ""
+    try:
+        st = StatsStore(str(db_path))
+        try:
+            got = st.backup_before_destructive("delete_old_legacy")
+        finally:
+            st._conn.close()
+        if got:
+            backup_path = str(got)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("遗留 delete_old 前备份失败（继续执行）：%s", exc)
+
     try:
         affected = [r[0] for r in conn.execute(
             "SELECT DISTINCT month FROM gift_events WHERE ts < ?", (before_ts,)).fetchall()]
         deleted = conn.execute("DELETE FROM gift_events WHERE ts < ?", (before_ts,)).rowcount
+        deleted_guards = 0
+        has_guard = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='guard_events'"
+        ).fetchone()
+        if has_guard:
+            deleted_guards = conn.execute(
+                "DELETE FROM guard_events WHERE ts < ?", (before_ts,)).rowcount
         conn.execute("DELETE FROM monthly_blindbox_stats WHERE month < ?", (cut_month,))
         conn.execute("DELETE FROM monthly_gift_stats WHERE month < ?", (cut_month,))
         conn.commit()
@@ -1972,13 +2015,15 @@ def _delete_old_legacy_blocking(before_ts: int, cut_month: str) -> int:
             pass
     # 边界月份只删了一部分，聚合要按明细重算，否则会偏大
     if affected:
-        from app.storage import StatsStore  # noqa: PLC0415
-        store = StatsStore(str(_DB_PATH))
+        store = StatsStore(str(db_path))
         try:
             store.rebuild_monthly_stats(affected)
         finally:
             store._conn.close()
-    return deleted
+    out: dict = {"deleted_events": deleted, "deleted_guards": deleted_guards}
+    if backup_path:
+        out["backup_path"] = backup_path
+    return out
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -3756,10 +3801,84 @@ async def api_restart_room(room_id: str):
     return {"ok": True, "status": "running"}
 
 
+_DELETED_ROOMS_DIR = "data/deleted_rooms"
+#: 最多保留几个「已删除房间」的备份目录（超出按时间淘汰最旧的）。
+_DELETED_ROOMS_KEEP = 10
+#: 单库超过这个大小就不复制（复制一次要几十秒，而且磁盘要两倍空间），
+#: 但仍然如实告诉用户「没备份」，不制造「可以反悔」的错觉。
+_DELETED_ROOM_MAX_BYTES = 300 * 1024 * 1024
+
+
+def _backup_before_room_delete(room_id: str) -> tuple[str, str]:
+    """删房间前把数据库+配置存到 `data/deleted_rooms/<room>_<时间>/`。
+
+    删房间是**最彻底**的破坏性操作：`rmtree` 之后 `bot.db` 里几年的礼物、
+    弹幕、上舰记录全都没了。而 `delete_old` / `imports` 撤销 / `stats_repair`
+    都做了备份，唯独这里没有 —— 一次误点（前端虽然有一个 `confirm`，
+    但它和「删除一条记录」用的是同一个文案级别）就永久丢数据。
+
+    返回 (备份目录, 说明)。说明为空串表示备份成功；否则是「为什么没备份」，
+    会原样显示给用户。
+    """
+    from app.config import get_room_path
+
+    db_path = _room_db_path(room_id)
+    if not db_path.exists() or db_path.stat().st_size == 0:
+        return "", ""
+    size = db_path.stat().st_size
+    if size > _DELETED_ROOM_MAX_BYTES:
+        return "", (f"数据库 {size // 1048576} MB 超过备份上限"
+                    f"{_DELETED_ROOM_MAX_BYTES // 1048576} MB，未备份")
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    dest_dir = Path(_ROOMS_BASE_DIR).resolve() / _DELETED_ROOMS_DIR / f"{room_id}_{stamp}"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        # 用 SQLite 的 backup()（一致性快照）而不是 copy2：Bot 刚停，
+        # 但 -wal 里可能还有未 checkpoint 的页，直接拷主文件会漏数据。
+        src = sqlite3.connect(str(db_path))
+        try:
+            dst = sqlite3.connect(str(dest_dir / "bot.db"))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        # 配置也留一份：用户重建房间时能照着填。
+        # 用 atomic_write_text 而不是裸 write_text —— server.py 的
+        # 「唯一一处裸写是清空日志」这条不变量由 check_ident_traversal 守着，
+        # 而且备份写到一半崩掉留下半截文件同样会让用户误以为备份可用。
+        from app.config import atomic_write_text  # noqa: PLC0415
+        cfg = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
+        if cfg.exists():
+            atomic_write_text(dest_dir / "config.yaml", cfg.read_text(encoding="utf-8"))
+        atomic_write_text(
+            dest_dir / "info.txt",
+            f"room_id: {room_id}\ndeleted_at: {stamp}\nsize: {size} bytes\n")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("room %s 删除前备份失败：%s", room_id, exc)
+        return "", f"备份失败：{exc}"
+
+    # 只保留最近 N 份，别让「删房间」把磁盘塞满。
+    # **必须按时间排序，不能按目录名**：目录名是 `<room_id>_<时间>`，按名字排序
+    # 等于先按房间号排 —— 新建 1900002004_... 会排在旧的 99xxxxxx_... 前面，
+    # 于是「刚存好的备份」反而被当成最旧的删掉（实测：备份刚写完就没了）。
+    try:
+        base = Path(_ROOMS_BASE_DIR).resolve() / _DELETED_ROOMS_DIR
+        dirs = [d for d in base.iterdir() if d.is_dir()]
+        dirs.sort(key=lambda d: d.stat().st_mtime)
+        for d in dirs[:-_DELETED_ROOMS_KEEP]:
+            shutil.rmtree(str(d), ignore_errors=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("prune deleted_rooms failed: %s", exc)
+
+    return str(dest_dir), ""
+
+
 @app.delete("/api/rooms/{room_id}")
 async def api_delete_room(room_id: str):
-    """删除房间（停止进程 + 删目录）."""
-    import shutil
+    """删除房间（停止进程 + 备份数据库 + 删目录）."""
     from app.config import get_room_path
 
     # **必须先停同进程 Bot**：冻结 exe 的房间 Bot 就是当前进程里的 Task，
@@ -3773,28 +3892,44 @@ async def api_delete_room(room_id: str):
     room_dir = _safe_subdir(rooms_root, str(room_id))
     if room_dir is None:
         return JSONResponse({"error": "invalid room id"}, status_code=400)
+
+    backup_path, backup_note = ("", "")
     if room_dir.exists():
-        # 停完 Bot 之后仍可能有「刚写过日志的线程」短暂占着句柄（Windows），
-        # 退让几次再放弃；失败也要说清楚，不能只回一个 500。
-        last_exc: Exception | None = None
-        for attempt in range(6):
-            try:
-                shutil.rmtree(str(room_dir))
-                last_exc = None
-                break
-            except PermissionError as exc:
-                last_exc = exc
-                await asyncio.sleep(0.2 * (attempt + 1))
-            except FileNotFoundError:
-                last_exc = None
-                break
+        backup_path, backup_note = await asyncio.to_thread(
+            _backup_before_room_delete, room_id)
+
+    if room_dir.exists():
+        # rmtree 放线程里：房间目录里有 bot.db（可能几百 MB）+ 日志，
+        # 在事件循环里删会把**所有房间**的机器人一起卡住（exe 模式共用循环）。
+        def _rmtree_with_retry() -> Exception | None:
+            last: Exception | None = None
+            for attempt in range(6):
+                try:
+                    shutil.rmtree(str(room_dir))
+                    return None
+                except PermissionError as exc:
+                    # 停完 Bot 之后仍可能有「刚写过日志的线程」短暂占着句柄（Windows）
+                    last = exc
+                    time.sleep(0.2 * (attempt + 1))
+                except FileNotFoundError:
+                    return None
+            return last
+
+        last_exc = await asyncio.to_thread(_rmtree_with_retry)
         if last_exc is not None:
             logger.warning("room %s rmtree failed: %s", room_id, last_exc)
             return JSONResponse(
                 {"error": f"房间已停止，但目录删除失败（文件仍被占用）：{last_exc}"},
                 status_code=500)
-    logger.info("room deleted: %s", room_id)
-    return {"ok": True}
+    logger.info("room deleted: %s (backup=%s)", room_id, backup_path or backup_note or "none")
+    result: dict[str, Any] = {"ok": True}
+    if backup_path:
+        result["backup_path"] = backup_path
+        result["message"] = f"房间已删除；数据库备份在 {backup_path}"
+    elif backup_note:
+        result["message"] = f"房间已删除，但**没有备份**：{backup_note}"
+        result["backup_warning"] = backup_note
+    return result
 
 
 def _redact_llm_key(data: Any, request: Request) -> Any:
@@ -5694,15 +5829,17 @@ def _clean_orphan_monthly_stats(db_path: Path) -> None:
 
 
 def _danmaku_log_blocking(db_path: Path, limit: int, offset: int,
-                          date_from: str, date_to: str, asc: bool) -> dict:
+                          date_from: str, date_to: str, asc: bool,
+                          ranges: list[tuple[int, int]] | None = None) -> dict:
     """弹幕分页 + 总数（同步，调用方必须 to_thread）。"""
     from app.storage import StatsStore  # noqa: PLC0415
 
     store = StatsStore(str(db_path))
     try:
         rows = store.get_danmaku_log(limit=limit, offset=offset, date_from=date_from,
-                                     date_to=date_to, asc=asc)
-        total = store.get_danmaku_log_count(date_from=date_from, date_to=date_to)
+                                     date_to=date_to, asc=asc, ranges=ranges)
+        total = store.get_danmaku_log_count(date_from=date_from, date_to=date_to,
+                                            ranges=ranges)
         return {"rows": rows, "total": total}
     finally:
         try:
@@ -5726,7 +5863,8 @@ def _danmaku_dates_blocking(db_path: Path) -> list[str]:
 
 
 def _danmaku_export_blocking(db_path: Path, date_from: str, date_to: str,
-                             asc: bool) -> str:
+                             asc: bool,
+                             ranges: list[tuple[int, int]] | None = None) -> str:
     """导出弹幕为 CSV 文本（同步，调用方必须 to_thread）。
 
     导出必须拿全量：分页接口的 1000 条上限是防拖库的，套到导出上就是
@@ -5740,7 +5878,8 @@ def _danmaku_export_blocking(db_path: Path, date_from: str, date_to: str,
     store = StatsStore(str(db_path))
     try:
         rows = store.get_danmaku_log(limit=1_000_000, offset=0, date_from=date_from,
-                                     date_to=date_to, asc=asc, cap=1_000_000)
+                                     date_to=date_to, asc=asc, cap=1_000_000,
+                                     ranges=ranges)
     finally:
         try:
             store.close()
@@ -5757,13 +5896,27 @@ def _danmaku_export_blocking(db_path: Path, date_from: str, date_to: str,
     return buf.getvalue()
 
 
-def _danmaku_clear_blocking(db_path: Path, date_from: str, date_to: str) -> int:
-    """按日期范围删除弹幕（同步，调用方必须 to_thread）。"""
+def _danmaku_clear_blocking(db_path: Path, date_from: str, date_to: str,
+                            ranges: list[tuple[int, int]] | None = None) -> dict:
+    """按日期范围删除弹幕（同步，调用方必须 to_thread）。
+
+    删之前**先备份**：界面上写着「此操作不可恢复」，而一旦带了备份，
+    用户真的点错日期也还能捞回来（`data/backups/`，和其它破坏性操作一致）。
+    """
     from app.storage import StatsStore  # noqa: PLC0415
 
     store = StatsStore(str(db_path))
+    backup_path = ""
     try:
-        return store.clear_danmaku_log(date_from=date_from, date_to=date_to)
+        try:
+            got = store.backup_before_destructive("danmaku_clear")
+            if got:
+                backup_path = str(got)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("清空弹幕前备份失败（继续执行）：%s", exc)
+        deleted = store.clear_danmaku_log(date_from=date_from, date_to=date_to,
+                                         ranges=ranges)
+        return {"deleted": deleted, "backup_path": backup_path}
     finally:
         try:
             store.close()
@@ -5774,7 +5927,7 @@ def _danmaku_clear_blocking(db_path: Path, date_from: str, date_to: str) -> int:
 @app.get("/api/danmaku_log")
 async def api_get_danmaku_log(request: Request, room_id: str = "", limit: int = 50,
                               offset: int = 0, date_from: str = "", date_to: str = "",
-                              asc: int = 1):
+                              asc: int = 1, dates: str = ""):
     """弹幕记录（按房间）。
 
     `room_id` 是**查询参数**，不在路径里 —— 中间件的房间 ACL 只看路径，
@@ -5796,7 +5949,8 @@ async def api_get_danmaku_log(request: Request, room_id: str = "", limit: int = 
         if not db_path.exists():
             return {"rows": [], "total": 0}
         return await asyncio.to_thread(
-            _danmaku_log_blocking, db_path, limit, offset, date_from, date_to, bool(asc))
+            _danmaku_log_blocking, db_path, limit, offset, date_from, date_to, bool(asc),
+            _parse_dates_param(dates))
     except Exception as exc:  # noqa: BLE001
         logger.exception("danmaku_log get failed")
         return JSONResponse({"error": str(exc)}, status_code=500)
@@ -5817,16 +5971,27 @@ async def api_room_danmaku_dates(room_id: str):
 
 @app.get("/api/rooms/{room_id}/danmaku/export")
 async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
-                                        date_to: str = "", asc: int = 1):
-    """按日期范围导出弹幕为 CSV。"""
+                                        date_to: str = "", asc: int = 1,
+                                        dates: str = ""):
+    """按日期导出弹幕为 CSV（`dates=` 支持多选的非连续日期）。"""
     db_path = _room_db_path(room_id)
     if not db_path.exists():
         return JSONResponse({"error": "no data"}, status_code=404)
     try:
+        ranges = _parse_dates_param(dates)
         text = await asyncio.to_thread(
-            _danmaku_export_blocking, db_path, date_from, date_to, bool(asc))
+            _danmaku_export_blocking, db_path, date_from, date_to, bool(asc), ranges)
         fname = f"danmaku_{room_id}"
-        if date_from or date_to:
+        if ranges:
+            # **HTTP 头只能放 ISO-8859-1**：这里绝对不能用中文（如「2段选中日期」），
+            # 否则 starlette 在拼 Content-Disposition 时抛
+            # `'latin-1' codec can't encode characters`，整个导出 500。
+            # 用「首日_末日_段数」这种纯 ASCII 形式，信息量一样。
+            sel = [x.strip() for x in str(dates or "").split(",") if x.strip()]
+            head = sel[0] if sel else ""
+            tail = sel[-1] if sel else ""
+            fname += f"_{head}_{tail}_{len(ranges)}seg"
+        elif date_from or date_to:
             fname += f"_{date_from or ''}_{date_to or ''}"
         fname += ".csv"
         return Response(
@@ -5840,15 +6005,19 @@ async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
 
 
 @app.delete("/api/rooms/{room_id}/danmaku/clear")
-async def api_room_danmaku_clear_dates(room_id: str, date_from: str = "", date_to: str = ""):
-    """按日期范围删除弹幕记录。"""
+async def api_room_danmaku_clear_dates(room_id: str, date_from: str = "", date_to: str = "",
+                                       dates: str = ""):
+    """按日期删除弹幕记录（`dates=` 支持多选的非连续日期）。
+
+    不传任何日期参数 = 清空该房间**全部**弹幕（前端有二次确认，属既有功能）。
+    """
     db_path = _room_db_path(room_id)
     if not db_path.exists():
         return {"deleted": 0}
     try:
-        count = await asyncio.to_thread(
-            _danmaku_clear_blocking, db_path, date_from, date_to)
-        return {"deleted": count}
+        return await asyncio.to_thread(
+            _danmaku_clear_blocking, db_path, date_from, date_to,
+            _parse_dates_param(dates))
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku clear failed: %s", room_id, exc, exc_info=True)
         return JSONResponse({"error": str(exc)}, status_code=500)
@@ -10884,12 +11053,14 @@ createApp({
             danmakuErr.value = '';
             const roomId = selectedRoom.value?.room_id;
             if (!roomId) return;
-            // build date params
+            // 选中的日期**原样**发给后端（`dates=` 逗号分隔）。
+            // 以前取 sel[0]..sel[last] 当区间：只勾 1 号和 5 号会连带显示中间
+            // 没勾的日子，用户以为「筛选没生效」。
             const sel = Array.from(dmSelectedDates.value).sort();
-            let df = '', dt = '';
-            if (sel.length) { df = sel[0]; dt = sel[sel.length-1]; }
-            dmDateFrom.value = df; dmDateTo.value = dt;
-            const url = `/api/danmaku_log?room_id=${roomId}&limit=${danmakuLimit.value}&offset=${danmakuOffset.value}&date_from=${df}&date_to=${dt}&asc=${dmAsc.value ? 1 : 0}`;
+            dmDateFrom.value = sel.length ? sel[0] : '';
+            dmDateTo.value = sel.length ? sel[sel.length-1] : '';
+            const dq = sel.length ? `&dates=${encodeURIComponent(sel.join(','))}` : '';
+            const url = `/api/danmaku_log?room_id=${roomId}&limit=${danmakuLimit.value}&offset=${danmakuOffset.value}${dq}&asc=${dmAsc.value ? 1 : 0}`;
             try {
                 const res = await fetch(url, {credentials: 'include'});
                 if (res.status === 401) { loggedIn.value = false; return; }
@@ -10905,18 +11076,23 @@ createApp({
             if (!rid || !dmSelectedDates.value.size) { alert('请先选择日期'); return; }
             const sel = Array.from(dmSelectedDates.value).sort();
             const a = dmAsc.value ? 1 : 0;
-            await downloadUrl(`/api/rooms/${rid}/danmaku/export?date_from=${sel[0]}&date_to=${sel[sel.length-1]}&asc=${a}`, `danmaku_${rid}_${sel[0]}_${sel[sel.length-1]}.csv`);
+            // 同样不能取 min/max：否则「导出选中的 2 天」会多导出中间所有天
+            await downloadUrl(`/api/rooms/${rid}/danmaku/export?dates=${encodeURIComponent(sel.join(','))}&asc=${a}`,
+                `danmaku_${rid}_${sel.join('_')}.csv`);
         }
         async function clearDanmakuLog() {
             const rid = selectedRoom.value?.room_id;
             if (!rid) return;
             const sel = Array.from(dmSelectedDates.value).sort();
             const label = sel.length ? `所选 ${sel.length} 天的弹幕记录` : '所有弹幕记录';
-            if (!confirm(`确定清空${label}？此操作不可恢复！`)) return;
+            // 说清两件事：① 只删勾中的那些天（不取 min/max）；② 会先自动备份。
+            if (!confirm(`确定清空${label}？
+
+数据库会先自动备份到 data/backups/，备份保留最近几份。`)) return;
             danmakuErr.value = '';
             try {
                 let url = `/api/rooms/${rid}/danmaku/clear`;
-                if (sel.length) url += `?date_from=${sel[0]}&date_to=${sel[sel.length-1]}`;
+                if (sel.length) url += `?dates=${encodeURIComponent(sel.join(','))}`;
                 const res = await fetch(url, {method: 'DELETE', credentials: 'include'});
                 if (res.status === 401) { loggedIn.value = false; return; }
                 if (!res.ok) throw new Error((await res.text()).slice(0,80));
@@ -11355,15 +11531,19 @@ createApp({
             } catch(e) { alert('停止失败: ' + e.message); }
         }
         async function deleteRoom(roomId, name) {
-            if (!confirm(`⚠️ 确定删除房间「${name || roomId}」（${roomId}）？\n这将停止服务并删除所有数据！`)) return;
+            if (!confirm(`⚠️ 确定删除房间「${name || roomId}」（${roomId}）？\n\n这会停止服务并删除礼物/弹幕/上舰的**全部历史数据**。\n数据库会先备份到 data/deleted_rooms/（只保留最近 10 份）。`)) return;
             try {
                 const res = await fetch(`/api/rooms/${roomId}`, {
                     method: 'DELETE', credentials: 'include',
                 });
                 if (!res.ok) throw new Error((await res.text()).slice(0,80));
+                // 后端会把备份路径（或「没备份」的原因）放在 message 里 ——
+                // 这是用户唯一一次能看到「后悔药在哪」的机会，必须显式告知。
+                const data = await res.json().catch(() => ({}));
                 editingRoom.value = null;
                 roomConfig.value = null;
                 await loadRooms();
+                if (data && data.message) alert(data.message);
             } catch(e) { alert('删除失败: ' + e.message); }
         }
         async function editRoomConfig(roomId) {
