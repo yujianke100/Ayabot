@@ -791,17 +791,31 @@ class LiveRobot:
             self.write_heartbeat("stopped")
         except Exception:  # noqa: BLE001
             pass
-        await self._stop_danmaku()
+        try:
+            await self._stop_danmaku()
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("shutdown: stop danmaku failed: %s", exc)
         for name in ("_msg_worker_task", "_periodic_task", "_heartbeat_task",
                      "_danmaku_guard_task", "_credential_task", "_bg_guard_task"):
             task = getattr(self, name, None)
             if task is None:
                 continue
             task.cancel()
+            # `await task` 对一个**已经异常退出**的任务会把它自己的异常再抛一次，
+            # 而 `suppress(CancelledError)` 接不住 RuntimeError。以前这里没有兜住，
+            # 于是 `shutdown()` 半路中断 —— 调用方（`stop_bot_in_process`）只看到
+            # 「停的时候出了个 warning」，而 Bot 主 Task 根本没被 cancel：
+            # 界面显示「已停止」，后台还在收礼物、还在写库；再点「启动」就是两个 Bot。
             with suppress(asyncio.CancelledError):
-                await task
+                try:
+                    await task
+                except Exception as exc:  # noqa: BLE001
+                    self.logger.warning("shutdown: 后台任务 %s 退出时异常：%s", name, exc)
         self._in_pk = False
-        self.store.close()
+        try:
+            self.store.close()
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("shutdown: close store failed: %s", exc)
 
     async def _is_room_live(self) -> Optional[bool]:
         """查直播间是否在播。**三态**：True 在播 / False 未开播 / None 查不到。

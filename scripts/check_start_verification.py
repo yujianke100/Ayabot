@@ -192,6 +192,89 @@ async def scenario() -> None:
            live_refresh_loops() == 1, f"n={live_refresh_loops()}")
         await pm.stop_room_async(ROOM)
         ok("全停干净", live_refresh_loops() == 0, f"n={live_refresh_loops()}")
+
+        # ── [7] 停止：某个后台任务已经崩了，stop 也真的能停 ──
+        # `LiveRobot.shutdown()` 里 `await task` 对一个已异常退出的任务会把它自己的
+        # 异常重抛一次（`suppress(CancelledError)` 接不住 RuntimeError），而
+        # `stop_bot_in_process` 以前整个函数体共用一个 try/except →
+        # `task.cancel()` 被跳过 → 界面「已停止」，Bot 还在收礼物、还在写库。
+        print("[7] 停止：后台任务崩过也要真的停下来")
+        build_room()
+
+        async def run_with_dead_worker(self):
+            async def boom_worker():
+                raise RuntimeError("发弹幕的后台任务崩了")
+
+            t = asyncio.create_task(boom_worker())
+            await asyncio.sleep(0.1)
+            # 守护任务放弃重建时，属性就停在这个已死的任务上（真实形状）
+            self._msg_worker_task = t
+            while True:
+                await asyncio.sleep(0.1)
+
+        B.LiveRobot.run = run_with_dead_worker
+        ok_start7 = await pm.start_bot_in_process(ROOM)
+        ok("起得来", ok_start7 is True, repr(ok_start7))
+        await asyncio.sleep(0.4)
+        entry7 = pm._inproc_bots.get(ROOM)
+        bot_task = entry7[2] if entry7 else None
+        robot7 = (entry7[0].get("robot") if entry7 else None)
+        ok("Bot 主 Task 活着", bot_task is not None and not bot_task.done())
+        await pm.stop_room_async(ROOM)
+        await asyncio.sleep(0.4)
+        still = bot_task is not None and not bot_task.done()
+        ok("**stop 之后 Bot 主 Task 必须结束**（否则「已停止」是假的）", not still)
+        ok("停止后 entry 也没了", ROOM not in pm._inproc_bots)
+        # **这条单独验证 `shutdown()` 里的 except**：后台任务崩了以后 `await task`
+        # 会重抛它自己的异常，shutdown() 半路中断 → 末尾的 `store.close()` 被跳过
+        # → SQLite 连接泄漏 → Windows 上连房间目录都删不掉（WinError 32）。
+        # 光靠「主 Task 有没有结束」验不出来：`stop_bot_in_process` 的三步拆分
+        # 会把 abort 兜住，所以两个修复会互相掩盖。
+        closed = False
+        if robot7 is not None:
+            try:
+                robot7.store._conn.execute("SELECT 1")
+            except Exception:  # noqa: BLE001
+                closed = True
+        ok("**shutdown() 被打断了也要 close 掉 store**（否则删房间 WinError 32）",
+           closed, "store 还开着")
+        if still:
+            bot_task.cancel()
+            try:
+                await bot_task
+            except BaseException:  # noqa: BLE001
+                pass
+
+        # ── [8] robot.shutdown() 自己抛异常，stop 也必须能停 ──
+        # 这条单独验证 `stop_bot_in_process` 的三步拆分（[7] 验不出来：
+        # shutdown() 内部一旦全兜住就不会抛，拆分与否结果一样）。
+        print("[8] shutdown() 自己抛异常时，stop 仍然必须能停")
+        build_room()
+        B.LiveRobot.run = quiet_run
+        real_shutdown = B.LiveRobot.shutdown
+
+        async def raising_shutdown(self):
+            raise RuntimeError("shutdown 自己炸了")
+
+        B.LiveRobot.shutdown = raising_shutdown
+        try:
+            ok_start8 = await pm.start_bot_in_process(ROOM)
+            ok("起得来", ok_start8 is True, repr(ok_start8))
+            entry8 = pm._inproc_bots.get(ROOM)
+            task8 = entry8[2] if entry8 else None
+            await pm.stop_room_async(ROOM)
+            await asyncio.sleep(0.4)
+            ok("**shutdown() 抛异常也必须把 Bot 主 Task 停掉**",
+               task8 is not None and task8.done(),
+               f"done={task8.done() if task8 else None}")
+            if task8 is not None and not task8.done():
+                task8.cancel()
+                try:
+                    await task8
+                except BaseException:  # noqa: BLE001
+                    pass
+        finally:
+            B.LiveRobot.shutdown = real_shutdown
     finally:
         A.AuthManager.prepare_credential = real_prepare
         B.LiveRobot.run = real_run
@@ -203,10 +286,11 @@ async def scenario() -> None:
 
 def structural() -> None:
     pm_src = (ROOT / "app/process_manager.py").read_text(encoding="utf-8")
+    bot_src = (ROOT / "app/bot.py").read_text(encoding="utf-8")
     auth_src = (ROOT / "app/auth.py").read_text(encoding="utf-8")
     srv_src = (ROOT / "app/web/server.py").read_text(encoding="utf-8")
 
-    print("[7] 两条启动路径都要有验证窗口")
+    print("[9] 两条启动路径都要有验证窗口")
     ok("子进程路径仍用 _START_VERIFY_SECONDS", "_START_VERIFY_SECONDS" in pm_src)
     ok("同进程路径也用了 _START_VERIFY_SECONDS",
        pm_src.count("_START_VERIFY_SECONDS") >= 2,
@@ -216,7 +300,7 @@ def structural() -> None:
     ok("旧注释「返回 True 表示已受理」不许回来",
        "返回 True 表示已受理" not in pm_src)
 
-    print("[8] 刷新循环的清理点")
+    print("[10] 刷新循环的清理点")
     ok("AuthManager 有同步版 cancel_refresh_now", "def cancel_refresh_now(self)" in auth_src)
     # 用 AST 看**函数体里有没有 Await 节点** —— 直接搜字符串会被注释/文档字符串里的
     # "await" 骗到（第一版就是这么红的）。
@@ -235,7 +319,7 @@ def structural() -> None:
     ok("启动前清理上一轮 entry",
        re.search(r"stale = _inproc_bots\.pop\(room_id, None\)", pm_src) is not None)
 
-    print("[9] 失败必须报到界面上（不能 200 + ok:true）")
+    print("[11] 失败必须报到界面上（不能 200 + ok:true）")
     ok("_read_bot_error_reason 存在且不删除文件",
        "def _read_bot_error_reason" in pm_src
        and "unlink" not in pm_src.split("def _read_bot_error_reason")[1].split("\ndef ")[0])
@@ -245,9 +329,22 @@ def structural() -> None:
        re.search(r'def api_restart_room.*?"重启失败：\{detail\}"', srv_src, re.S) is not None)
 
 
+    print("[12] 停止路径不许被 shutdown() 的异常打断")
+    ok("stop_bot_in_process 把 task.cancel 放在 shutdown 的 try 之外",
+       re.search(r"await robot\.shutdown\(\).*?except Exception[^\n]*\n[^\n]*\n\s*try:\s*\n\s*loop_closed",
+                 pm_src, re.S) is not None)
+    ok("shutdown() 里 await 后台任务另包了一层 except Exception",
+       re.search(r"with suppress\(asyncio\.CancelledError\):\s*\n\s*try:\s*\n\s*await task\s*\n\s*except Exception",
+                 bot_src) is not None)
+    ok("shutdown() 的 _stop_danmaku 也单独兜底",
+       re.search(r"try:\s*\n\s*await self\._stop_danmaku\(\)\s*\n\s*except Exception", bot_src)
+       is not None)
+
+
 def main() -> int:
     asyncio.run(scenario())
     structural()
+
     print()
     if FAILS:
         print(f"FAIL {len(FAILS)} 项：")

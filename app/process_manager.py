@@ -385,10 +385,17 @@ async def stop_bot_in_process(room_id: str) -> bool:
     if entry is None:
         return True
     holder, auth, task = entry
-    try:
-        robot = holder.get("robot")
-        if robot is not None:
+    # 三步**各自独立兜底**：`robot.shutdown()` 抛了也必须继续 cancel 主 Task。
+    # 以前整个函数体共用一个 try/except，于是 shutdown() 里任何一个异常
+    # （最典型的是它 await 一个已经崩掉的后台任务）都会让 `task.cancel()` 被跳过 ——
+    # 界面显示「已停止」，Bot 还在收礼物、还在写库，再点「启动」变成两个 Bot。
+    robot = holder.get("robot")
+    if robot is not None:
+        try:
             await robot.shutdown()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("room %s robot.shutdown() 失败（继续强制停）：%s", room_id, exc)
+    try:
         loop_closed = task.get_loop().is_closed()
         task.cancel()
         if not loop_closed:
@@ -396,9 +403,14 @@ async def stop_bot_in_process(room_id: str) -> bool:
                 await task
             except asyncio.CancelledError:
                 pass
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("room %s bot task 退出时异常：%s", room_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("room %s cancel bot task failed: %s", room_id, exc)
+    try:
         await auth.stop()
-    except Exception as exc:
-        logger.warning("room %s in-process stop error: %s", room_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("room %s auth.stop failed: %s", room_id, exc)
     from app.logutil import drop_tracked  # noqa: PLC0415
     drop_tracked(room_id)   # 日志句柄必须关，否则 Windows 上删不掉房间目录
     logger.info("room %s in-process bot stopped", room_id)
