@@ -210,8 +210,16 @@ def main() -> int:
         ok("删除房间再校验一次", "_safe_subdir(rooms_root, str(room_id))" in src)
         ok("中间件校验房间号", "_valid_ident(_m_room.group(1))" in src)
         ok("中间件校验账号 uid", "_valid_ident(_m_acc.group(1))" in src)
+        # 锚点用「admin 短路」本身，不要用短路后的那一行：那一行后来从
+        # `call_next` 换成了 `_serve_with_cookie_slide(...)`（会话滑动过期），
+        # 于是原来那条断言抛 `ValueError: substring not found`（不是断言变红，
+        # 是整个脚本崩掉 —— 批量跑时连后面几组都不会执行）。
+        _ADMIN_SHORT = 'if role == "admin":' + chr(10) + "        return await "
         ok("校验在 admin 短路之前",
-           src.index("_valid_ident(_m_room.group(1))") < src.index('if role == "admin":\n        return await call_next'))
+           src.count(_ADMIN_SHORT) == 1
+           and src.index("_valid_ident(_m_room.group(1))") < src.index(_ADMIN_SHORT)
+           and src.index("_valid_ident(_m_acc.group(1))") < src.index(_ADMIN_SHORT),
+           src.count(_ADMIN_SHORT))
         ok("B站账号前缀只给管理员", '"/api/bili_accounts",' in src
            and "_ADMIN_ONLY_PREFIXES" in src)
         ok("凭证写入是原子写（auth.py）",

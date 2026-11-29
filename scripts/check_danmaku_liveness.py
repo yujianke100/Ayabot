@@ -85,7 +85,18 @@ def main() -> int:
     ok("记录语句存在", i_stamp > 0)
     ok("记录早于 PK 分支的 return", i_stamp < i_pk)
     ok("记录早于噪音过滤的 return", i_stamp < i_noisy)
-    ok("贴着 _bump_event_count", 0 < i_stamp - i_bump < 400, f"间隔 {i_stamp - i_bump} 字符")
+    # 断言的目的：时间戳必须在 `_on_all_events` **最前面**（在那串 early return 之前），
+    # 不是在数「中间夹了多少字」。第八轮在两者之间插入了「带后缀 cmd 兜底」分支，
+    # 字符间隔从 ~200 涨到 1510 —— 原来的 `< 400` 是拿实现细节当契约。
+    # 改成结构性断言：_bump 与 _stamp 之间不许出现 `return`。
+    # 只看**代码行**：注释里提到 "early return" 是说明文字，不是语句
+    between_code = [ln for ln in src[i_bump:i_stamp].splitlines()
+                    if ln.strip() and not ln.strip().startswith("#")]
+    ok("中间没有 return 语句（不会被提前跳过去）",
+       not any("return" in ln for ln in between_code),
+       [ln.strip() for ln in between_code if "return" in ln][:2])
+    ok("间隔在合理范围（< 3000 字符）", 0 < i_stamp - i_bump < 3000,
+       f"间隔 {i_stamp - i_bump} 字符")
 
     print("[2] 健康连接不重连")
     bot = make_bot()

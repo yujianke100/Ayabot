@@ -689,6 +689,9 @@ class LiveRobot:
                 pass
         if self.auth is not None:
             self.auth.mark_ok()
+            # 刷新循环必须一起换对象：否则它还在校验启动时那个（已失效的），
+            # 每隔一个 interval 就把 needs_login 写回磁盘 —— 红条「修好又冒出来」。
+            self.auth.update_credential(credential)
         self.logger.info("credential hot-swapped (re-login detected)")
         # 重建连接：让新的凭证真正生效（旧连接可能还是匿名/过期会话）
         if self._danmaku is not None or self._danmaku_task is not None:
@@ -1989,6 +1992,15 @@ class LiveRobot:
     async def _on_all_events(self, event: dict[str, Any]) -> None:
         event_type = event.get("type", "?")
         self._bump_event_count(event_type)
+        # 心跳时间戳必须记在这里 —— 在**任何** early return 之前。
+        #
+        # 以前它写在下面「带后缀 cmd 兜底」分支之后，而那个分支里有 `return`：
+        # 一个房间如果主要收到的是带后缀的事件（B站 对 DANMU_MSG 一直这么发，
+        # 礼物/上舰偶发也会带），`_last_event_ts` 就永远不更新 →
+        # 180 秒后 `_danmaku_health_action()` 判定「连接假死」→ 强制重连 →
+        # 重连后又只收到带后缀事件 → **无限重连**。
+        # 用户看到的就是「机器人莫名其妙断开/关闭，点一下重启又好了」。
+        self._last_event_ts = time.time()
 
         # ── 带后缀的 cmd 兜底 ──
         # bilibili_api 是拿 `cmd` 原文直接 dispatch 的（只对 DANMU_MSG 做过
@@ -2019,9 +2031,8 @@ class LiveRobot:
                 except Exception as exc:  # noqa: BLE001
                     self.logger.error("处理 %s 失败: %s", event_type, exc, exc_info=True)
                 return
-        # 必须在这里记：下面有一串 early return（PK / 噪音 / 已知事件），
-        # 而心跳包是以 "VIEW" 事件进来的 —— 放到后面就永远数不到。
-        self._last_event_ts = time.time()
+        # （心跳时间戳已经在函数最开头记过了 —— 见上面的注释：
+        #  它必须早于所有 early return，包括带后缀 cmd 的那一段。）
 
         # ── 捕获所有 PK 相关事件（不管叫什么名字） ──
         if event_type.startswith("PK_") or event_type.startswith("pk_"):

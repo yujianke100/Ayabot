@@ -42,6 +42,25 @@ def newest_exe() -> str:
     return str(built[-1]) if built else ""
 
 
+def judge(rc: int, flaky: bool, out: str) -> str:
+    """单次运行的判定：PASS / SKIP / FLAKY / FAIL。
+
+    **以前这里没有 FAIL 分支**：`rc != 0` 且不是 flaky 时直接落到最后的
+    `else` → "PASS"。于是汇总里的「0 FAIL」永远成立、`fails` 列表恒为空，
+    任何真失败都被报成通过。实测 `check_danmaku_liveness` 单跑 exit=1，
+    批量跑却显示 PASS —— 我的整套门禁一直在说谎。
+    """
+    if flaky:
+        return "FLAKY"
+    if rc != 0:
+        return "FAIL"
+    # 只认「整行以 SKIP： 开头」的显式跳过。以前只要输出里出现 "SKIP"
+    # 两个字就算跳过，导致中间打印过「xx 豁免 SKIP」的脚本被误报成跳过。
+    if re.search(r"^SKIP[：:]", out.strip(), re.M):
+        return "SKIP"
+    return "PASS"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("filters", nargs="*", help="只跑名字包含这些关键词的脚本")
@@ -89,15 +108,7 @@ def main() -> int:
                 flaky = True
                 rc, out = 0, out2
         elapsed = time.time() - started
-        if flaky:
-            verdict = "FLAKY"
-        elif re.search(r"^SKIP[：:]", out.strip(), re.M):
-            # 只认「整行以 SKIP： 开头」的显式跳过。
-            # 以前只要输出里出现 "SKIP" 两个字就算跳过，导致中间打印过
-            # 「xx 豁免 SKIP」的检查脚本被误报成跳过（它其实全绿跑完了）。
-            verdict = "SKIP"
-        else:
-            verdict = "PASS"
+        verdict = judge(rc, flaky, out)
         results.append((p.stem, verdict, elapsed, out))
         print(f"  {verdict:4s}  {p.stem:32s} {elapsed:6.1f}s")
 

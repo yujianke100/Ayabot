@@ -207,6 +207,11 @@ class StatsStore:
                 content TEXT NOT NULL
             );
 
+            -- 弹幕日志的日期过滤 / 保留期清理 / 计数全走 ts 区间。
+            -- 没有这个索引时每一次都是整表扫（10 万行实测单日过滤 13.7ms），
+            -- 而保留期清理是 DELETE ... WHERE ts < ?，同样会扫全表。
+            CREATE INDEX IF NOT EXISTS idx_danmaku_log_ts ON danmaku_log(ts);
+
             -- 大航海（上舰）记录：B站 同一次开通会推送 GUARD_BUY / USER_TOAST_MSG /
             -- USER_TOAST_MSG_V2 三种事件，靠 (uid, start_time) 唯一索引去重
             CREATE TABLE IF NOT EXISTS guard_events (
@@ -258,6 +263,10 @@ class StatsStore:
         # 实测 20 万行：没有它时按用户查要 6.7s，有它是毫秒级。
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_gift_events_uid_ts ON gift_events(uid, ts)")
+        # 弹幕日志的 ts 索引同理：`CREATE TABLE IF NOT EXISTS` 不会重跑建表段，
+        # 老库永远补不上，而日期过滤 / 保留期清理 / 计数全按 ts 区间查。
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_danmaku_log_ts ON danmaku_log(ts)")
         if added:
             self._conn.commit()
         self._maybe_fix_guard_start_time_unit()

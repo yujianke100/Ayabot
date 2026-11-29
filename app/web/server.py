@@ -1702,6 +1702,16 @@ async def api_logout(request: Request):
 
 @app.get("/api/ranking")
 async def api_ranking(start: str, end: str, gift_type: str = "all"):
+    """api_ranking —— 薄包装，真正的活在线程里跑。"""
+    return await asyncio.to_thread(
+        _api_ranking_blocking,
+        start,
+        end,
+        gift_type,
+    )
+
+
+def _api_ranking_blocking(start: str, end: str, gift_type: str = "all"):
     """
     gift_type: all / gift / blindbox
     """
@@ -1756,11 +1766,18 @@ async def api_ranking(start: str, end: str, gift_type: str = "all"):
         logger.exception("ranking api failed")
         return JSONResponse({"error": str(exc)}, status_code=500)
 
-
 @app.get("/api/user_gifts")
 async def api_user_gifts(uid: int, date: str, gift_type: str = "all"):
+    """遗留接口：薄包装，真正的活在线程里跑（`_ensure_gift_cache` 先在外面等）。"""
+    await _ensure_gift_cache()
+    return await asyncio.to_thread(_api_user_gifts_blocking, uid, date, gift_type)
+
+
+def _api_user_gifts_blocking(uid: int, date: str, gift_type: str = "all"):
     try:
-        await _ensure_gift_cache()
+        # `_ensure_gift_cache()` 已经在包装层 await 过了：这里是**同步**函数，
+        # 里面不能有 await（否则就是一个 `def` 里写 await 的语法错误，
+        # 或者被当成协程对象永远不执行）。
         day_start, day_end = _parse_date(date)
 
         where_clause = "uid = ? AND ts >= ? AND ts < ?"
@@ -1843,6 +1860,14 @@ async def api_user_gifts(uid: int, date: str, gift_type: str = "all"):
 
 @app.get("/api/user_dates")
 async def api_user_dates(uid: int):
+    """api_user_dates —— 薄包装，真正的活在线程里跑。"""
+    return await asyncio.to_thread(
+        _api_user_dates_blocking,
+        uid,
+    )
+
+
+def _api_user_dates_blocking(uid: int):
     """获取某用户有送礼记录的所有日期（去重后的 YYYY-MM-DD 列表）."""
     try:
         conn = _get_db()
@@ -1862,7 +1887,6 @@ async def api_user_dates(uid: int):
     except Exception as exc:
         logger.exception("user_dates api failed")
         return JSONResponse({"error": str(exc)}, status_code=500)
-
 
 @app.get("/api/time")
 async def api_time():
@@ -1896,28 +1920,42 @@ async def api_delete_old(request: Request):
         return JSONResponse({"error": "bad date format, use YYYY-MM-DD"}, status_code=400)
 
     try:
-        # 破坏性操作：禁止退化到「随便一个房间库」，否则会删错人的数据
-        conn = _get_db(allow_room_fallback=False)
+        # 删一整段历史 + 重算聚合是秒级的（大库更久），必须放线程里。
+        deleted = await asyncio.to_thread(_delete_old_legacy_blocking, before_ts, cut_month)
+        return {"deleted_events": deleted}
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("delete failed")
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+def _delete_old_legacy_blocking(before_ts: int, cut_month: str) -> int:
+    """遗留接口 `/api/delete_old` 的同步实现（调用方必须 to_thread）。"""
+    # 破坏性操作：禁止退化到「随便一个房间库」，否则会删错人的数据
+    conn = _get_db(allow_room_fallback=False)
+    try:
         affected = [r[0] for r in conn.execute(
             "SELECT DISTINCT month FROM gift_events WHERE ts < ?", (before_ts,)).fetchall()]
         deleted = conn.execute("DELETE FROM gift_events WHERE ts < ?", (before_ts,)).rowcount
         conn.execute("DELETE FROM monthly_blindbox_stats WHERE month < ?", (cut_month,))
         conn.execute("DELETE FROM monthly_gift_stats WHERE month < ?", (cut_month,))
         conn.commit()
-        # 边界月份只删了一部分，聚合要按明细重算，否则会偏大
-        if affected:
-            from app.storage import StatsStore
-            store = StatsStore(str(_DB_PATH))
-            try:
-                store.rebuild_monthly_stats(affected)
-            finally:
-                store._conn.close()
-        return {"deleted_events": deleted}
-    except FileNotFoundError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=404)
-    except Exception as exc:
-        logger.exception("delete failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+    finally:
+        # 失败路径也要关连接（Windows 上泄漏的 sqlite 句柄会锁住库文件）
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    # 边界月份只删了一部分，聚合要按明细重算，否则会偏大
+    if affected:
+        from app.storage import StatsStore  # noqa: PLC0415
+        store = StatsStore(str(_DB_PATH))
+        try:
+            store.rebuild_monthly_stats(affected)
+        finally:
+            store._conn.close()
+    return deleted
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -4650,6 +4688,17 @@ async def api_room_ranking(room_id: str, rStart: str = "", rEnd: str = "", rType
 
 @app.get("/api/rooms/{room_id}/user_gifts")
 async def api_room_user_gifts(room_id: str, uid: int = 0, date: str = "", gift_type: str = "all"):
+    """api_room_user_gifts —— 薄包装，真正的活在线程里跑。"""
+    return await asyncio.to_thread(
+        _api_room_user_gifts_blocking,
+        room_id,
+        uid,
+        date,
+        gift_type,
+    )
+
+
+def _api_room_user_gifts_blocking(room_id: str, uid: int = 0, date: str = "", gift_type: str = "all"):
     """获取指定房间某用户某天的送礼详情."""
     db_path = _room_db_path(room_id)
     if not db_path.exists() or not uid or not date:
@@ -4742,6 +4791,21 @@ async def api_room_user_gifts(room_id: str, uid: int = 0, date: str = "", gift_t
             except Exception:  # noqa: BLE001
                 pass
 
+def _guards_blocking(db_path: Path, rStart: str, rEnd: str, limit: int) -> dict:
+    """大航海列表 + 汇总（同步，调用方必须 to_thread）。"""
+    from app.storage import StatsStore  # noqa: PLC0415
+
+    store = StatsStore(str(db_path))
+    try:
+        items = store.list_guard_events(date_from=rStart, date_to=rEnd, limit=limit)
+        totals = store.get_guard_totals(date_from=rStart, date_to=rEnd)
+        return {"items": items, "totals": totals}
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
 
 @app.get("/api/rooms/{room_id}/guards")
 async def api_room_guards(room_id: str, rStart: str = "", rEnd: str = "", limit: int = 200):
@@ -4750,15 +4814,9 @@ async def api_room_guards(room_id: str, rStart: str = "", rEnd: str = "", limit:
     if not db_path.exists():
         return {"items": [], "totals": {"count": 0, "value": 0, "captain": 0, "commander": 0, "governor": 0}}
     try:
-        from app.storage import StatsStore  # noqa: PLC0415
-
-        store = StatsStore(str(db_path))
-        try:
-            items = store.list_guard_events(date_from=rStart, date_to=rEnd, limit=max(1, min(limit, 1000)))
-            totals = store.get_guard_totals(date_from=rStart, date_to=rEnd)
-        finally:
-            store.close()
-        return {"items": items, "totals": totals}
+        # 大航海列表 + 汇总要读两次表，放线程里（和弹幕/排行同一类）
+        return await asyncio.to_thread(
+            _guards_blocking, db_path, rStart, rEnd, max(1, min(limit, 1000)))
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s guards query failed: %s", room_id, exc)
         return JSONResponse({"error": str(exc)}, status_code=500)
@@ -4766,6 +4824,15 @@ async def api_room_guards(room_id: str, rStart: str = "", rEnd: str = "", limit:
 
 @app.get("/api/rooms/{room_id}/user_dates")
 async def api_room_user_dates(room_id: str, uid: int = 0):
+    """api_room_user_dates —— 薄包装，真正的活在线程里跑。"""
+    return await asyncio.to_thread(
+        _api_room_user_dates_blocking,
+        room_id,
+        uid,
+    )
+
+
+def _api_room_user_dates_blocking(room_id: str, uid: int = 0):
     """获取指定房间某用户有送礼记录的所有日期."""
     db_path = _room_db_path(room_id)
     if not db_path.exists() or not uid:
@@ -4794,7 +4861,6 @@ async def api_room_user_dates(room_id: str, uid: int = 0):
                 conn.close()
             except Exception:  # noqa: BLE001
                 pass
-
 
 def _all_dates_blocking(db_path: Path) -> list[str]:
     """有送礼记录的日期列表（同步实现，必须在线程里跑）。
@@ -5559,19 +5625,104 @@ def _clean_orphan_monthly_stats(db_path: Path) -> None:
 # ══════════════════════════════════════════════════════════════
 
 
+# ── 弹幕链路：同步实现 ──────────────────────────────────────────
+# 这一组**必须**放线程里跑。exe（冻结）模式下 WebUI 和所有房间机器人共用同一个
+# 事件循环，而这些操作全是整表级的：
+#   10 万行实测：取日期 178ms、导出（取数 89ms + CSV 构建 215ms）= 305ms、
+#   单日过滤 13.7ms（没有 ts 索引时是整表扫）。
+# 以前这四个端点直接在 async 函数里 `StatsStore(...)`，点一次「导出弹幕」
+# 所有机器人一起卡 300ms —— 和第九轮修的 overlay 接口是同一类问题，
+# 只是那次的检查脚本用的是硬编码端点名单，弹幕链路一条都没被覆盖。
+
+
+def _danmaku_log_blocking(db_path: Path, limit: int, offset: int,
+                          date_from: str, date_to: str, asc: bool) -> dict:
+    """弹幕分页 + 总数（同步，调用方必须 to_thread）。"""
+    from app.storage import StatsStore  # noqa: PLC0415
+
+    store = StatsStore(str(db_path))
+    try:
+        rows = store.get_danmaku_log(limit=limit, offset=offset, date_from=date_from,
+                                     date_to=date_to, asc=asc)
+        total = store.get_danmaku_log_count(date_from=date_from, date_to=date_to)
+        return {"rows": rows, "total": total}
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _danmaku_dates_blocking(db_path: Path) -> list[str]:
+    """有弹幕记录的日期列表（同步，调用方必须 to_thread）。"""
+    from app.storage import StatsStore  # noqa: PLC0415
+
+    store = StatsStore(str(db_path))
+    try:
+        return store.get_danmaku_dates()
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _danmaku_export_blocking(db_path: Path, date_from: str, date_to: str,
+                             asc: bool) -> str:
+    """导出弹幕为 CSV 文本（同步，调用方必须 to_thread）。
+
+    导出必须拿全量：分页接口的 1000 条上限是防拖库的，套到导出上就是
+    「点了导出全部，CSV 里只有前 1000 条」—— 用户看不出来，因为文件本身没错。
+    """
+    import csv
+    import io
+
+    from app.storage import StatsStore  # noqa: PLC0415
+
+    store = StatsStore(str(db_path))
+    try:
+        rows = store.get_danmaku_log(limit=1_000_000, offset=0, date_from=date_from,
+                                     date_to=date_to, asc=asc, cap=1_000_000)
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["时间", "用户", "UID", "内容"])
+    for r in rows:
+        # 导出时间按配置时区呈现，和界面上看到的日期一致
+        ts = (datetime.datetime.fromtimestamp(r["ts"], tzutil.get_tz())
+              .strftime("%Y-%m-%d %H:%M:%S")) if r.get("ts") else ""
+        w.writerow([ts, r.get("uname", ""), r.get("uid", ""), r.get("content", "")])
+    return buf.getvalue()
+
+
+def _danmaku_clear_blocking(db_path: Path, date_from: str, date_to: str) -> int:
+    """按日期范围删除弹幕（同步，调用方必须 to_thread）。"""
+    from app.storage import StatsStore  # noqa: PLC0415
+
+    store = StatsStore(str(db_path))
+    try:
+        return store.clear_danmaku_log(date_from=date_from, date_to=date_to)
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 @app.get("/api/danmaku_log")
-async def api_get_danmaku_log(room_id: str = "", limit: int = 50, offset: int = 0, date_from: str = "", date_to: str = "", asc: int = 1):
+async def api_get_danmaku_log(room_id: str = "", limit: int = 50, offset: int = 0,
+                              date_from: str = "", date_to: str = "", asc: int = 1):
     try:
         db_path = _room_db_path(room_id) if room_id else Path(_DB_PATH)
         if not db_path.exists():
             return {"rows": [], "total": 0}
-        from app.storage import StatsStore
-        store = StatsStore(str(db_path))
-        rows = store.get_danmaku_log(limit=limit, offset=offset, date_from=date_from, date_to=date_to, asc=bool(asc))
-        total = store.get_danmaku_log_count(date_from=date_from, date_to=date_to)
-        store.close()
-        return {"rows": rows, "total": total}
-    except Exception as exc:
+        return await asyncio.to_thread(
+            _danmaku_log_blocking, db_path, limit, offset, date_from, date_to, bool(asc))
+    except Exception as exc:  # noqa: BLE001
         logger.exception("danmaku_log get failed")
         return JSONResponse({"error": str(exc)}, status_code=500)
 
@@ -5583,48 +5734,33 @@ async def api_room_danmaku_dates(room_id: str):
     if not db_path.exists():
         return []
     try:
-        from app.storage import StatsStore
-        store = StatsStore(str(db_path))
-        dates = store.get_danmaku_dates()
-        store.close()
-        return dates
-    except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return await asyncio.to_thread(_danmaku_dates_blocking, db_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("room %s danmaku dates failed: %s", room_id, exc, exc_info=True)
+        return JSONResponse({"error": f"读取弹幕日期失败：{exc}"}, status_code=500)
 
 
 @app.get("/api/rooms/{room_id}/danmaku/export")
-async def api_room_danmaku_export_dates(room_id: str, date_from: str = "", date_to: str = "", asc: int = 1):
+async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
+                                        date_to: str = "", asc: int = 1):
     """按日期范围导出弹幕为 CSV。"""
-    import csv, io
     db_path = _room_db_path(room_id)
     if not db_path.exists():
         return JSONResponse({"error": "no data"}, status_code=404)
     try:
-        from app.storage import StatsStore
-        store = StatsStore(str(db_path))
-        # 导出必须拿全量：分页接口的 1000 条上限是防拖库的，套到导出上就是
-        # 「点了导出全部，CSV 里只有前 1000 条」——用户看不出来，因为文件本身没错。
-        rows = store.get_danmaku_log(limit=1_000_000, offset=0, date_from=date_from,
-                                     date_to=date_to, asc=bool(asc), cap=1_000_000)
-        store.close()
-        buf = io.StringIO()
-        w = csv.writer(buf)
-        w.writerow(["时间", "用户", "UID", "内容"])
-        for r in rows:
-            # 导出时间按配置时区呈现，和界面上看到的日期一致
-            ts = (datetime.datetime.fromtimestamp(r["ts"], tzutil.get_tz())
-                  .strftime("%Y-%m-%d %H:%M:%S")) if r.get("ts") else ""
-            w.writerow([ts, r.get("uname",""), r.get("uid",""), r.get("content","")])
+        text = await asyncio.to_thread(
+            _danmaku_export_blocking, db_path, date_from, date_to, bool(asc))
         fname = f"danmaku_{room_id}"
         if date_from or date_to:
             fname += f"_{date_from or ''}_{date_to or ''}"
         fname += ".csv"
         return Response(
-            content=buf.getvalue(),
+            content=text,
             media_type="text/csv",
             headers={"Content-Disposition": f'attachment; filename="{fname}"'},
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("room %s danmaku export failed: %s", room_id, exc, exc_info=True)
         return JSONResponse({"error": str(exc)}, status_code=500)
 
 
@@ -5635,13 +5771,14 @@ async def api_room_danmaku_clear_dates(room_id: str, date_from: str = "", date_t
     if not db_path.exists():
         return {"deleted": 0}
     try:
-        from app.storage import StatsStore
-        store = StatsStore(str(db_path))
-        count = store.clear_danmaku_log(date_from=date_from, date_to=date_to)
-        store.close()
+        count = await asyncio.to_thread(
+            _danmaku_clear_blocking, db_path, date_from, date_to)
         return {"deleted": count}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("room %s danmaku clear failed: %s", room_id, exc, exc_info=True)
         return JSONResponse({"error": str(exc)}, status_code=500)
+
+
 
 
 # ══════════════════════════════════════════════════════════════
@@ -5666,6 +5803,92 @@ def _verify_api_token(request: Request) -> bool:
             return True
 
     return False
+
+
+
+def _verify_api_token(request: Request) -> bool:
+    """验证外部 API Token（支持全局和按房间两种模式）。"""
+    token = request.query_params.get("token", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
+
+    # 1. 先检查全局 token
+    if _API_TOKEN and token == _API_TOKEN:
+        return True
+
+    # 2. 如果传了 room_id，检查该房间的 token
+    room_id = request.query_params.get("room_id", "")
+    if room_id:
+        raw = _load_room_raw_config(room_id)
+        web_ui = _cfg_dict(raw.get("web_ui"))
+        if web_ui.get("api_enabled") and web_ui.get("api_token") == token:
+            return True
+
+    return False
+
+
+@app.get("/api/external/user_stats")
+async def api_external_user_stats(
+    request: Request,
+    room_id: str = "",
+    uid: int = 0,
+    period: str = "all",
+):
+    """
+    外部查询接口：获取用户指定时间范围的礼物/盲盒统计。
+    
+    Args:
+        room_id: 房间号（多房间模式必填）
+        uid: B站 UID
+        period: 时间范围 today|week|month|all
+    
+    需要 Token 认证：?token=xxx 或 Authorization: Bearer xxx
+    """
+    if not _verify_api_token(request):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+    if not uid:
+        return JSONResponse({"error": "uid is required"}, status_code=400)
+
+    # 确定数据库路径
+    if room_id:
+        db_path = _room_db_path(room_id)
+    else:
+        db_path = Path(_DB_PATH)
+
+    if not db_path.exists():
+        return JSONResponse({"error": "room data not found"}, status_code=404)
+    try:
+        # 查询 + 拼结果整段放线程：同步跑会冻住事件循环（见函数注释）
+        return await asyncio.to_thread(_external_user_stats_blocking, db_path, uid, period)
+    except Exception as exc:
+        logger.exception("external user_stats failed")
+        return JSONResponse({"error": str(exc)}, status_code=500)
+
+
+@app.get("/api/external/api_token")
+async def api_external_get_token(request: Request):
+    """获取当前 API Key 配置状态和接口地址。"""
+    global _API_DOMAIN
+
+    # 优先使用配置的域名，否则自动检测
+    if _API_DOMAIN:
+        base = _API_DOMAIN.rstrip("/")
+    else:
+        host = request.headers.get("host", f"{_HTTP_HOST}:{_HTTP_PORT}")
+        scheme = request.headers.get("x-forwarded-proto", "http")
+        base = f"{scheme}://{host}"
+    api_url = f"{base}/api/external/user_stats"
+
+    if _API_TOKEN:
+        masked = _API_TOKEN[:4] + "*" * min(len(_API_TOKEN) - 4, 8) + _API_TOKEN[-2:] if len(_API_TOKEN) > 8 else "****"
+    else:
+        masked = ""
+    return {
+        "ok": True,
+        "has_key": bool(_API_TOKEN),
+        "key_masked": masked,
+        "api_url": api_url,
+        "api_domain": _API_DOMAIN,
+    }
 
 
 def _external_user_stats_blocking(db_path: Path, uid, period) -> dict:
@@ -5880,71 +6103,6 @@ def _external_user_stats_blocking(db_path: Path, uid, period) -> dict:
             conn.close()
         except Exception:  # noqa: BLE001
             pass
-
-@app.get("/api/external/user_stats")
-async def api_external_user_stats(
-    request: Request,
-    room_id: str = "",
-    uid: int = 0,
-    period: str = "all",
-):
-    """
-    外部查询接口：获取用户指定时间范围的礼物/盲盒统计。
-    
-    Args:
-        room_id: 房间号（多房间模式必填）
-        uid: B站 UID
-        period: 时间范围 today|week|month|all
-    
-    需要 Token 认证：?token=xxx 或 Authorization: Bearer xxx
-    """
-    if not _verify_api_token(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
-
-    if not uid:
-        return JSONResponse({"error": "uid is required"}, status_code=400)
-
-    # 确定数据库路径
-    if room_id:
-        db_path = _room_db_path(room_id)
-    else:
-        db_path = Path(_DB_PATH)
-
-    if not db_path.exists():
-        return JSONResponse({"error": "room data not found"}, status_code=404)
-    try:
-        # 查询 + 拼结果整段放线程：同步跑会冻住事件循环（见函数注释）
-        return await asyncio.to_thread(_external_user_stats_blocking, db_path, uid, period)
-    except Exception as exc:
-        logger.exception("external user_stats failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
-
-
-@app.get("/api/external/api_token")
-async def api_external_get_token(request: Request):
-    """获取当前 API Key 配置状态和接口地址。"""
-    global _API_DOMAIN
-
-    # 优先使用配置的域名，否则自动检测
-    if _API_DOMAIN:
-        base = _API_DOMAIN.rstrip("/")
-    else:
-        host = request.headers.get("host", f"{_HTTP_HOST}:{_HTTP_PORT}")
-        scheme = request.headers.get("x-forwarded-proto", "http")
-        base = f"{scheme}://{host}"
-    api_url = f"{base}/api/external/user_stats"
-
-    if _API_TOKEN:
-        masked = _API_TOKEN[:4] + "*" * min(len(_API_TOKEN) - 4, 8) + _API_TOKEN[-2:] if len(_API_TOKEN) > 8 else "****"
-    else:
-        masked = ""
-    return {
-        "ok": True,
-        "has_key": bool(_API_TOKEN),
-        "key_masked": masked,
-        "api_url": api_url,
-        "api_domain": _API_DOMAIN,
-    }
 
 
 @app.post("/api/external/api_token")

@@ -144,13 +144,22 @@ def main() -> int:
         ok("有软失败时不报纯成功", "房间 ${data.room_id} 已创建，但：" in SRC)
         ok("后端不再有 `return {\"ok\": ok}` 写法",
            '{"ok": ok}' not in SRC, SRC.count('{"ok": ok}'))
-        ok("三个写接口都改成 5xx",
-           SRC.count('"error": "配置保存失败（详见服务端日志）"') == 1
-           and SRC.count('"error": "配置导入失败（详见服务端日志）"') == 1
-           and SRC.count('"error": "全局配置保存失败（详见服务端日志）"') == 1,
-           [SRC.count('"error": "配置保存失败（详见服务端日志）"'),
-            SRC.count('"error": "配置导入失败（详见服务端日志）"'),
-            SRC.count('"error": "全局配置保存失败（详见服务端日志）"')])
+        # **断言行为，不要断言字符串字面量**。这三处文案后来被收敛进
+        # `_save_cfg_or_error(body, path, what)` 一个函数里（`f"{what}失败…"`），
+        # 行为没变（仍然是 500 + 可读原因 + 422 for ConfigError），
+        # 但原来那条 grep 三个字面量的断言就永远红了。
+        ok("三个写接口都走统一的 _save_cfg_or_error",
+           SRC.count("_save_cfg_or_error(") == 4,        # 3 个调用 + 1 个定义
+           SRC.count("_save_cfg_or_error("))
+        i = SRC.index("def _save_cfg_or_error(")
+        tail = SRC[i:]
+        stops = [k for k in (tail.find(chr(10) + "def ", 10),
+                             tail.find(chr(10) + "async def ", 10),
+                             tail.find(chr(10) + "@app.", 10)) if k > 0]
+        helper = tail[:min(stops)] if stops else tail
+        ok("统一出口：普通失败 -> 500", "status_code=500" in helper, helper[-220:])
+        ok("统一出口：配置本身坏了 -> 422 + ConfigError 原文",
+           "status_code=422" in helper and "ConfigError" in helper)
 
         # ── 4. update_config_from_dict 仍是「合并」而不是「整份替换」 ──
         print("[4] 保存不能把没提交的字段清掉")

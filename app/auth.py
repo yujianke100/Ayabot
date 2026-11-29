@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -11,6 +12,10 @@ from typing import Optional
 from bilibili_api import Credential, login_v2
 
 from .config import AppConfig, HEARTBEAT_FILE, atomic_write_text
+
+# 账号 uid 会拼进文件路径（accounts/<uid>/credential.json），必须先白名单校验。
+# B站 的 DedeUserID 一定是纯数字，所以不需要放宽成通用标识符规则。
+_ACCOUNT_UID_RE = re.compile(r"^[0-9]{1,32}$")
 
 # 凭证状态文件（写在房间 data 目录，WebUI 读取后引导用户重新登录）
 AUTH_STATUS_FILE = "auth_status.json"
@@ -37,6 +42,12 @@ class AuthManager:
         self._refresh_task: Optional[asyncio.Task[None]] = None
         self._status: str = STATUS_OK
         self._reason: str = ""
+        # **当前**凭证对象。`_refresh_loop` 不能闭包捕获启动时那一个：
+        # 运行中用户重新扫码后 `_swap_credential` 会换掉新对象，而刷新循环
+        # 还在盯旧的（已经失效的）那个 → 每到 interval 就重新写一次
+        # needs_login，界面上的红条「修好了又冒出来」，而且新凭证永远不会
+        # 被刷新（ac_time_value 一过期就彻底失效）。
+        self._current_credential: Optional[Credential] = None
         # 上次校验时的凭证文件签名，避免每次轮询都打 B 站接口
         self._last_signature: Optional[tuple] = None
         self._last_validated: float = 0.0
@@ -110,7 +121,7 @@ class AuthManager:
         并在后台轮询 accounts/<uid>/credential.json，扫码成功后自动恢复。
         """
         credential = self.load_credential_sync()
-
+        self._current_credential = credential
         # 三态判定：True 直接用；False 才要求重新扫码；None 先重试几次。
         checked: Optional[bool] = None
         if credential is not None:
@@ -205,6 +216,7 @@ class AuthManager:
                 continue
             self.logger.info("扫码登录成功，凭证已恢复，机器人继续运行")
             self.mark_ok()
+            self._current_credential = credential
             self._save_credential(credential)
             self.mark_validated()
             return credential
@@ -234,13 +246,11 @@ class AuthManager:
         # 必须是 str：`Path / int` 会抛 TypeError，而这里在**凭证恢复链路**上
         # （每次心跳都会走），一旦抛异常，用户扫完码也恢复不了登录。
         # 配置加载已经 str() 过一次，但脚本/插件可能直接赋值 int。
-        uid = str(self.config.account_uid or "")
-        if uid:
-            store_path = Path(self.config.auth.credential_store_path)
-            project_root = (
-                store_path.parent.parent.parent.parent if store_path.is_absolute() else Path()
-            )
-            paths.append(project_root / "accounts" / uid / "credential.json")
+        # 路径形状和 `_load_stored_credential` / `_save_credential` 共用同一个构造器，
+        # 三处必须指向同一个文件（历史 bug：读写分别是 accounts/ 和 rooms/）。
+        p = self._accounts_credential_path(str(self.config.account_uid or ""))
+        if p is not None:
+            paths.append(p)
         paths.append(Path(self.config.auth.credential_store_path))
         return paths
 
@@ -265,11 +275,22 @@ class AuthManager:
         self._last_signature = self._signature()
         self._last_validated = time.time()
 
+    def update_credential(self, credential: Credential) -> None:
+        """热更新后让后台刷新循环盯住**新**对象。
+
+        `LiveRobot._swap_credential()` 换完凭证必须调这个。否则刷新循环还在
+        校验启动时那一个（已经失效的）→ 每隔一个 interval 就把 needs_login
+        重新写回磁盘，用户看到的红条「修好了又自己冒出来」；同时新凭证的
+        `ac_time_value` 永远不会被刷新，到期后彻底失效。
+        """
+        self._current_credential = credential
+
     # ── 后台刷新 ────────────────────────────────────────────
 
     def start_refresh_loop(self, credential: Credential) -> None:
         if self._refresh_task is not None:
             return
+        self._current_credential = credential
         self._refresh_task = asyncio.create_task(self._refresh_loop(credential))
 
     async def stop(self) -> None:
@@ -293,16 +314,9 @@ class AuthManager:
 
     def _load_stored_credential(self) -> Optional[Credential]:
         # 优先从统一的 accounts/<uid>/credential.json 加载
-        uid = str(self.config.account_uid or "")
-        if uid:
-            # 从 credential_store_path 反推项目根目录
-            # credential_store_path = /root/ayabot/rooms/<id>/data/credential.json
-            # 项目根 = 上4级 = /root/ayabot/
-            store_path = Path(self.config.auth.credential_store_path)
-            project_root = store_path.parent.parent.parent.parent if store_path.is_absolute() else Path()
-            accounts_path = project_root / "accounts" / uid / "credential.json"
-            if accounts_path.exists():
-                return self._load_credential_file(accounts_path)
+        accounts_path = self._accounts_credential_path(str(self.config.account_uid or ""))
+        if accounts_path is not None and accounts_path.exists():
+            return self._load_credential_file(accounts_path)
 
         # 降级到旧的 per-room 路径
         path = Path(self.config.auth.credential_store_path)
@@ -329,10 +343,54 @@ class AuthManager:
             self.logger.warning("failed to load credential store: %s", exc)
             return None
 
-    def _save_credential(self, credential: Credential) -> None:
-        path = Path(self.config.auth.credential_store_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+    def _accounts_credential_path(self, uid: str) -> Optional[Path]:
+        """`accounts/<uid>/credential.json`；uid/路径形状不对时返回 None。"""
+        if not _ACCOUNT_UID_RE.match(str(uid or "")):
+            return None
+        store_path = Path(self.config.auth.credential_store_path)
+        if not store_path.is_absolute():
+            return None
+        # 只有**标准部署形状**才认为 accounts/ 在项目根：
+        #   <root>/rooms/<room>/data/credential.json  →  上 4 级 = <root>
+        # 其它形状（隔离夹具把 credential_store_path 指到 scratch 里、或者用户
+        # 自定义了一个单文件路径）爬 4 级会爬到共享目录，凭空造出一个
+        # accounts/<uid>/ 并让下一次启动读到错的文件 —— 宁可退化成只用 legacy。
+        if store_path.parent.name != "data" or store_path.parent.parent.parent.name != "rooms":
+            return None
+        return store_path.parent.parent.parent.parent / "accounts" / str(uid) / "credential.json"
 
+    def _credential_write_paths(self, credential: Credential) -> list[Path]:
+        """凭证必须落盘的**每一个**位置（去重，保持优先级顺序）。
+
+        `_load_stored_credential` 有两条路：`accounts/<uid>/credential.json` **优先**，
+        其次才是 `auth.credential_store_path`。而这里以前只写后者 —— 于是
+        `Credential.refresh()` 换到的**新 SESSDATA / ac_time_value 只落进了没人优先读的
+        那个文件**，`accounts/` 里永久停在旧值上。B站 的 cookie 刷新是**轮换**的
+        （旧 refresh_token/SESSDATA 立即作废），所以下一次启动会读到那份旧凭证 →
+        `check_valid` 返回 False → 界面报「登录凭证已失效，请重新扫码」。
+
+        用户看到的正好是「上次还好好的，这次打开就说凭证失效，只能重扫」——
+        而磁盘上明明躺着一份刚刷新过的有效凭证。写路径必须和读路径一样全。
+        """
+        paths: list[Path] = []
+        # 用**凭证自己**的 DedeUserID 定位 accounts/ 目录（WebUI 扫码写的也是这个），
+        # 只有它缺失时才退回配置里的 account_uid。
+        #
+        # 绝不能把「配置 uid」和「凭证自称 uid」两个目录都写一遍：房间配的账号
+        # 万一不是这份凭证的账号（用户换绑过、或旧 per-room 文件是另一个号拷来的），
+        # 就会把**别人的**凭证覆盖掉 —— 同账号的其它房间一起被顶下线。
+        own_uid = str(credential.dedeuserid or "")
+        fallback_uid = str(self.config.account_uid or "")
+        uid = own_uid if _ACCOUNT_UID_RE.match(own_uid) else fallback_uid
+        p = self._accounts_credential_path(uid)
+        if p is not None:
+            paths.append(p)
+        legacy = Path(self.config.auth.credential_store_path)
+        if legacy not in paths:
+            paths.append(legacy)
+        return paths
+
+    def _save_credential(self, credential: Credential) -> None:
         cookies = credential.get_cookies()
         payload = {
             "SESSDATA": cookies.get("SESSDATA", ""),
@@ -345,7 +403,20 @@ class AuthManager:
         # 原子写：凭证文件被截断 = 这个房间**永远**登录不上，
         # 而报错信息看起来是「登录凭证失效」，用户会一直重新扫码也没用
         # （扫完写进去的还是可能被下一次刷新截断）。
-        atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+        #
+        # 每个位置单独 try：某一级目录不可写（只读挂载 / 权限变更）不能连累另一级，
+        # 否则「刷新成功但落盘失败」会被静默吞掉。
+        written: list[str] = []
+        for path in self._credential_write_paths(credential):
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+                written.append(str(path))
+            except Exception as exc:  # noqa: BLE001
+                self.logger.warning("persist credential to %s failed: %s", path, exc)
+        if not written:
+            self.logger.warning(
+                "凭证没能写到任何位置 —— 下次启动仍会读到旧凭证，可能会被要求重新扫码")
 
     async def _is_valid(self, credential: Credential) -> Optional[bool]:
         """凭证是否有效：**三态**。
@@ -397,8 +468,13 @@ class AuthManager:
         while True:
             await asyncio.sleep(interval)
 
+            # 每一轮都用**当前**对象，不是启动时闭包捕获的那个。
+            # 运行中重新扫码后 `_swap_credential()` → `update_credential()` 会换掉它；
+            # 继续校验旧对象的话，这里会一直判失效并重写 needs_login。
+            cred = self._current_credential or credential
+
             try:
-                valid = await credential.check_valid()
+                valid = await cred.check_valid()
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("periodic valid check failed: %s", exc)
                 continue
@@ -411,12 +487,12 @@ class AuthManager:
             if self._status != STATUS_OK:
                 self.mark_ok()
 
-            if not credential.has_ac_time_value():
+            if not cred.has_ac_time_value():
                 self.logger.debug("skip refresh check: no ac_time_value")
                 continue
 
             try:
-                need_refresh = await credential.check_refresh()
+                need_refresh = await cred.check_refresh()
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("refresh check failed: %s", exc)
                 continue
@@ -425,8 +501,8 @@ class AuthManager:
                 continue
 
             try:
-                await credential.refresh()
-                self._save_credential(credential)
+                await cred.refresh()
+                self._save_credential(cred)
                 self.logger.info("credential refreshed and persisted")
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("credential refresh failed: %s", exc)
