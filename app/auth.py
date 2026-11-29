@@ -29,10 +29,33 @@ _LOGIN_WAIT_POLL = 5.0
 _VALIDATE_ATTEMPTS = 3
 _VALIDATE_RETRY_DELAY = 2.0
 _MAX_VALIDATE_AGE = 120.0
+#: 凭证文件在这么久之内被别人改过 → 认为「另一个房间刚刷过」，本轮不再刷新。
+#: B站 的 cookie 刷新是**轮换**语义：用已被对方轮换作废的 sessdata 再刷一次，
+#: 会把双方刚拿到的新凭证一起搞坏。两个房间可以共用同一个 account_uid
+#: （实测部署里就有），所以这个跨进程让路是必需的。
+_REFRESH_GRACE_SECONDS = 90.0
 
 
 class CredentialError(RuntimeError):
     """凭证不可用且配置为不等待登录时抛出。"""
+
+
+def _credential_fingerprint(cred: Optional[Credential]) -> tuple:
+    """凭证的「身份指纹」：用来判断两份凭证是不是同一条。
+
+    只看 sessdata + ac_time_value —— 前者是轮换的主体，后者是刷新票。
+    两份对象的 fingerprint 相同就当作「没有变化」，不要惊动机器人去重连。
+    """
+    if cred is None:
+        return ()
+    try:
+        cookies = cred.get_cookies()
+    except Exception:  # noqa: BLE001
+        return ()
+    return (
+        str(cookies.get("SESSDATA") or ""),
+        str(cookies.get("ac_time_value") or ""),
+    )
 
 
 class AuthManager:
@@ -51,6 +74,8 @@ class AuthManager:
         # 上次校验时的凭证文件签名，避免每次轮询都打 B 站接口
         self._last_signature: Optional[tuple] = None
         self._last_validated: float = 0.0
+        #: 刷新循环从磁盘采用的凭证，等着交给机器人去 `_swap_credential()`。
+        self._adopted_for_swap: Optional[Credential] = None
 
     # ── 凭证状态（供 WebUI 展示/引导重新登录） ────────────────
 
@@ -259,6 +284,13 @@ class AuthManager:
 
         用于「运行中凭证失效 → 用户重新扫码 → 机器人自动恢复」的场景。
         """
+        # 刷新循环从磁盘采用过一份新凭证（共用账号的另一个房间刷的，或用户刚扫码）
+        # 时，优先把它交出去 —— 那才是「新凭证真正生效」的入口
+        # （机器人会 `_swap_credential()` 并**重建弹幕连接**）。
+        if self._adopted_for_swap is not None:
+            credential = self._adopted_for_swap
+            self._adopted_for_swap = None
+            return credential
         sig = self._signature()
         if sig == self._last_signature and time.time() - self._last_validated < _MAX_VALIDATE_AGE:
             return None
@@ -282,8 +314,19 @@ class AuthManager:
         校验启动时那一个（已经失效的）→ 每隔一个 interval 就把 needs_login
         重新写回磁盘，用户看到的红条「修好了又自己冒出来」；同时新凭证的
         `ac_time_value` 永远不会被刷新，到期后彻底失效。
+
+        另外把 `_last_signature` 一起对齐：这是「现在生效的就是它」的宣告，
+        不这样做的话刷新循环下一轮会认为「磁盘变了」→ 又用磁盘上那份覆盖回来，
+        把刚扫码拿到的对象换掉（值通常一样，但会白打一次接口、也会让
+        `_adopted_for_swap` 排队一个无意义的交换）。
         """
         self._current_credential = credential
+        self._adopted_for_swap = None
+        try:
+            self._last_signature = self._signature()
+            self._last_validated = time.time()
+        except Exception as exc:  # noqa: BLE001
+            self.logger.debug("update_credential: signature failed: %s", exc)
 
     # ── 后台刷新 ────────────────────────────────────────────
 
@@ -319,7 +362,12 @@ class AuthManager:
             task.cancel()
 
     def _credential_from_config(self) -> Optional[Credential]:
-        c = self.config.credential
+        # `getattr` 而不是 `self.config.credential`：凭证恢复链路（刷新循环、
+        # 扫码等待）会在**任何**配置形状上被调用，缺这一段就 AttributeError 把
+        # 整个后台任务打死 —— 用户看到的是「登录了也没用」。
+        c = getattr(self.config, "credential", None)
+        if c is None:
+            return None
         if not c.sessdata or not c.bili_jct:
             return None
         return Credential(
@@ -480,6 +528,76 @@ class AuthManager:
         self.logger.info("qr login success")
         return credential
 
+    async def _adopt_disk_credential(self, *, force: bool = False,
+                                     validate: bool = True) -> Optional[Credential]:
+        """磁盘上的凭证变了（另一个房间刷过 / 用户刚重新扫码）就换成它。
+
+        为什么必须有这一步：**多个房间可以共用同一个 B站 账号**
+        （实测部署里 `1732021585` 和 `1946287911` 就是同一个 `account_uid`），
+        每个房间有自己独立的 `AuthManager` 和独立的 `_refresh_loop`。
+        B站 的 cookie 刷新是**轮换**语义：A 房间刷新成功后，B 房间内存里那份
+        旧 sessdata 立刻作废。以前 B 房间下一轮 `check_valid()` 拿到
+        `isLogin=false` 就 `mark_needs_login()` —— 于是**磁盘上的凭证明明是好的，
+        界面上却说「登录凭证已失效，请重新扫码」**；用户扫完码能用一阵，
+        下次轮换又坏，来回反复。
+
+        `force=True` 时忽略签名比对（用于「已经判定失效、但先确认一下磁盘」）。
+        `validate=False` 时不打接口（刷新前的快速路径，反正调用方自己会校验）。
+        """
+        try:
+            sig = self._signature()
+        except Exception as exc:  # noqa: BLE001
+            self.logger.debug("adopt: signature failed: %s", exc)
+            return None
+        if not force and sig == self._last_signature:
+            return None
+        credential = self.load_credential_sync()
+        if credential is None:
+            return None
+        if validate:
+            try:
+                ok = await self._is_valid(credential)
+            except Exception as exc:  # noqa: BLE001
+                self.logger.debug("adopt: validate failed: %s", exc)
+                return None
+            if ok is not True:
+                # 磁盘上这份也不行（用户还没扫完/扫了别的号）→ 记下签名，
+                # 免得每轮都去问一次接口把人问限流。
+                self._last_signature = sig
+                return None
+        self._last_signature = sig
+        self._last_validated = time.time()
+        prev = self._current_credential
+        self._current_credential = credential
+        # 机器人（LiveRobot）手里另有一份 credential，用于发弹幕和已建立的连接。
+        # 这里换掉 auth 的对象但它并不知道 → 让它能在下一轮
+        # `try_pick_up_new_credential()` 里拿到这份新凭证去 `_swap_credential()`
+        # （那一步会重建弹幕连接，这才是新凭证真正生效的地方）。
+        #
+        # 只在**真的换了值**时才登记：`_last_signature` 初始是 None，第一轮必然
+        # 走进这里；无脑登记会让机器人在启动 300 秒后白白重建一次弹幕连接。
+        if _credential_fingerprint(prev) != _credential_fingerprint(credential):
+            self._adopted_for_swap = credential
+        self.logger.info("adopted credential from disk (另一个房间刷新或用户重新扫码)")
+        return credential
+
+    def _refreshed_by_other_process(self) -> bool:
+        """凭证文件在最近 `_REFRESH_GRACE_SECONDS` 内被别人改过 → 让出去。
+
+        这是跨进程的「谁先刷谁刷」消歧：两个房间在同一轮里都判定
+        `need_refresh=True`，谁先写谁就算数；另一个看到 mtime 很新就不再刷，
+        避免拿已被轮换作废的 sessdata 再刷一次（那会让双方互相作废）。
+        """
+        newest = 0.0
+        for path in self._credential_candidate_paths():
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+        if not newest:
+            return False
+        return (time.time() - newest) < _REFRESH_GRACE_SECONDS
+
     async def _refresh_loop(self, credential: Credential) -> None:
         interval = max(self.config.auth.refresh_interval_seconds, 300)
         while True:
@@ -490,6 +608,11 @@ class AuthManager:
             # 继续校验旧对象的话，这里会一直判失效并重写 needs_login。
             cred = self._current_credential or credential
 
+            # ① 先看磁盘：共用账号的另一个房间可能已经刷过（轮换会让我们的作废）
+            adopted = await self._adopt_disk_credential(validate=False)
+            if adopted is not None:
+                cred = adopted
+
             try:
                 valid = await cred.check_valid()
             except Exception as exc:  # noqa: BLE001
@@ -497,8 +620,21 @@ class AuthManager:
                 continue
 
             if not valid:
-                self.mark_needs_login("B站登录凭证已失效（Cookie 过期或被踢下线）")
-                continue
+                # ② **下结论之前先回查磁盘**。轮换刷新后旧 sessdata 立刻作废，
+                # 而磁盘上很可能已经有一份新的 —— 直接报警就是那条
+                # 「界面说凭证失效、其实磁盘上是好的」的假警报。
+                adopted = await self._adopt_disk_credential(force=True, validate=True)
+                if adopted is not None:
+                    cred = adopted
+                    try:
+                        valid = await cred.check_valid()
+                    except Exception:  # noqa: BLE001
+                        valid = False
+                if valid:
+                    self.mark_ok()
+                else:
+                    self.mark_needs_login("B站登录凭证已失效（Cookie 过期或被踢下线）")
+                    continue
 
             # 凭证恢复（用户已重新扫码）→ 清掉告警
             if self._status != STATUS_OK:
@@ -517,9 +653,18 @@ class AuthManager:
             if not need_refresh:
                 continue
 
+            # ③ 另一个进程刚刷过就不再刷（否则拿已作废的 sessdata 再刷一次）
+            if self._refreshed_by_other_process():
+                self.logger.info("skip refresh: 凭证文件刚被另一个房间更新过，先采用磁盘版本")
+                await self._adopt_disk_credential(force=True, validate=False)
+                continue
+
             try:
                 await cred.refresh()
                 self._save_credential(cred)
+                # 刷新后必须同步签名：否则下一轮 `_adopt_disk_credential` 会发现
+                # 「磁盘变了」→ 反复重新读取 + 校验，白打接口。
+                self.mark_validated()
                 self.logger.info("credential refreshed and persisted")
             except Exception as exc:  # noqa: BLE001
                 self.logger.warning("credential refresh failed: %s", exc)
