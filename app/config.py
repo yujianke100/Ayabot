@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import logging
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -810,6 +811,21 @@ def config_to_dict(config: AppConfig) -> dict[str, Any]:
             },
         },
     }
+
+
+def norm_path(value: Any) -> str:
+    """路径归一成「可比较」的字符串。
+
+    Windows 上同一个文件有大小写 / 分隔符 / 相对与绝对多种写法，直接字符串比较
+    会把「同一个文件」判成不一致。**WebUI 与机器人对比「配置有没有变」时必须用它**：
+    机器人写进心跳的是启动时那份配置的路径，WebUI 拿到的是刚从 YAML 读出来的，
+    两边写法不同但指向同一文件时不该报「配置不同步」。
+    任何异常都退回原样字符串（它跑在心跳里，绝不能因此抛异常）。
+    """
+    try:
+        return os.path.normcase(os.path.abspath(str(value)))
+    except Exception:  # noqa: BLE001
+        return str(value)
 
 
 def atomic_write_text(path: str | Path, text: str, backup: bool = False) -> None:

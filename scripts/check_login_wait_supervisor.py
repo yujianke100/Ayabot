@@ -196,7 +196,20 @@ def main() -> int:
         print("[6] 结构断言")
         ok("心跳文件名是共享常量", HEARTBEAT_FILE == "bot_status.json")
         ok("bot.py 不再自己定义", 'HEARTBEAT_FILE = "bot_status.json"' not in BOT_SRC)
-        ok("bot.py 从 config 导入", "from .config import AppConfig, HEARTBEAT_FILE" in BOT_SRC)
+        # 用 AST 查「从 .config 导入了 HEARTBEAT_FILE」，不要匹配那一行的字面量：
+        # 这行以后会因为加了别的名字而换行/加括号，字符串断言就会假红
+        # （本轮就是这么红的 —— 我往同一个 import 里加了 norm_path）。
+        import ast as _ast
+
+        _names: set[str] = set()
+        _mods: set[str] = set()
+        for _n in _ast.walk(_ast.parse(BOT_SRC)):
+            if isinstance(_n, _ast.ImportFrom):
+                _mods.add(str(_n.module or ""))
+                _names.update(a.name for a in _n.names)
+        ok("bot.py 从 .config 导入 HEARTBEAT_FILE",
+           "config" in _mods and "HEARTBEAT_FILE" in _names,
+           f"mods={sorted(_mods)} names={sorted(_names)[:8]}")
         ok("auth.py 从 config 导入", "HEARTBEAT_FILE" in AUTH_SRC.split("from .config import")[1][:200])
         ok("存在等待心跳写入函数", "def _write_waiting_heartbeat" in AUTH_SRC)
         # 「进入等待前先写一次」：prepare_credential 里那句必须在 return 之前

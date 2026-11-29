@@ -25,7 +25,8 @@ from bilibili_api import Credential, live, user
 from bilibili_api.utils.danmaku import Danmaku
 
 from .auth import _credential_fingerprint
-from .config import AppConfig, HEARTBEAT_FILE, KeywordRule, atomic_write_text
+from .config import (AppConfig, HEARTBEAT_FILE, KeywordRule, atomic_write_text,
+                     norm_path)
 from .gift_v2 import decode_send_gift_v2
 from .storage import GiftEvent, StatsStore
 
@@ -401,6 +402,12 @@ class LiveRobot:
             "credential_status": (
                 self.auth.load_status().get("status") if self.auth is not None else "ok"
             ),
+            # 机器人**实际在用**的库文件与账号。WebUI 每次请求都重新读
+            # config.yaml，而机器人用的是启动时的快照 —— 两边一旦不一致，
+            # 界面就会读另一个（通常是空的）库，显示「统计全是 0」，
+            # 而机器人其实一直在正常工作。有了这三个字段才能把这件事指出来。
+            "db_path": norm_path(self.config.storage.sqlite_path),
+            "account_uid": str(getattr(self.config, "account_uid", "") or ""),
             # 心跳自己写失败过几次 / 最近一次多久以前。
             # 写不进时界面拿到的是**上一份**心跳，所以这两个字段会滞后一个周期 ——
             # 但一旦恢复写成功，用户就能看到「刚才一直在失败」，而不是面对一个

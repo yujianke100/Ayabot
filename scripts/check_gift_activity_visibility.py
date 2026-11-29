@@ -87,7 +87,7 @@ def base_hb(**over) -> dict:
     return hb
 
 
-def call_rooms_endpoint(root: Path) -> dict:
+def call_rooms_endpoint(root: Path, *, running: bool = True) -> dict:
     """真的调用 `/api/rooms` 的处理函数（同步跑，注入管理员会话）。"""
     import asyncio
     from app.web import server as S
@@ -97,11 +97,18 @@ def call_rooms_endpoint(root: Path) -> dict:
     # 造一个管理员会话，绕开鉴权（这段只测心跳派生）
     token = "check-gift-activity-token"
     S._SESSIONS[token] = (time.time() + 3600, "admin", "admin", [])
+    # verdict 的后置门禁要求 status == running（进程真的在跑）。
+    # 测试环境里没有真进程，必须显式给一个，否则测的就不是那条分支。
+    real_status = S.room_status
+    S.room_status = lambda _rid: ("running" if running else "stopped")
 
     class _Req:
         cookies = {"session": token}
 
-    return asyncio.run(S.api_list_rooms(_Req()))
+    try:
+        return asyncio.run(S.api_list_rooms(_Req()))
+    finally:
+        S.room_status = real_status
 
 
 def main() -> int:
@@ -230,6 +237,82 @@ def main() -> int:
     bot_src = (ROOT / "app/bot.py").read_text(encoding="utf-8")
     for key in ("event_types", "last_gift_ts", "last_danmaku_ts", "unknown_gift_events"):
         ok(f"bot 心跳里写了 {key}", f'"{key}"' in bot_src)
+
+    # ── [9] 「正常状态」不许长得像故障（这轮从真实心跳抓到）─────────
+    print("[9] 三种「本来就不该有数据」的状态不许报 verdict")
+    # ① 没开播：一天里大部分时间都是这个状态，压根不该连弹幕
+    root = fresh()
+    write_hb(root, base_hb(live=False, danmaku_connected=False,
+                           danmaku_task_alive=False,
+                           event_types={}, last_gift_ts=0, last_danmaku_ts=0))
+    ga = call_rooms_endpoint(root)["rooms"][0].get("gift_activity") or {}
+    ok("没开播（live=False）→ verdict 为空", ga.get("verdict") == "",
+       repr(ga.get("verdict")))
+    ok("但原始诊断数字仍然透出（排障要用）",
+       ga.get("last_gift_age_seconds") == -1, str(ga.get("last_gift_age_seconds")))
+
+    # ② 等扫码：界面上已经有「请去扫码」的红条，再报「连接没打通」是误导
+    root = fresh()
+    write_hb(root, base_hb(live=False, danmaku_connected=False,
+                           danmaku_task_alive=False, waiting_login=True,
+                           event_types={}, last_gift_ts=0, last_danmaku_ts=0))
+    (root / "rooms" / ROOM / "data" / "auth_status.json").write_text(
+        json.dumps({"status": "needs_login", "reason": "B站登录凭证已失效"},
+                   ensure_ascii=False), encoding="utf-8")
+    row9 = call_rooms_endpoint(root)["rooms"][0]
+    ga = row9.get("gift_activity") or {}
+    ok("**等扫码时 verdict 为空**（不许和「请扫码」自相矛盾）",
+       ga.get("verdict") == "", repr(ga.get("verdict")))
+    ok("auth_status 仍然是 needs_login", row9.get("auth_status") == "needs_login",
+       row9.get("auth_status"))
+
+    # ②b **只有 needs_login 门禁能拦住的那一种**：live=True + 运行中 + 心跳新鲜
+    # 但凭证已经失效。真实成因是「播到一半 cookie 被踢」：连接还在（live/心跳
+    # 都在更新），auth_status 已经 needs_login，礼物因为缺 uid 全被丢弃 →
+    # gift_seen=0。没有这条门禁就会同时挂两条红条，一条说「请扫码」、
+    # 一条说「连接没打通」，后者是错的。
+    root = fresh()
+    write_hb(root, base_hb(live=True, event_types={},
+                           last_gift_ts=0, last_danmaku_ts=0))
+    (root / "rooms" / ROOM / "data" / "auth_status.json").write_text(
+        json.dumps({"status": "needs_login", "reason": "播到一半被踢下线"},
+                   ensure_ascii=False), encoding="utf-8")
+    ga = call_rooms_endpoint(root)["rooms"][0].get("gift_activity") or {}
+    ok("**在播但凭证失效 → verdict 为空**（只让「请扫码」那条出现）",
+       ga.get("verdict") == "", repr(ga.get("verdict")))
+
+    # ③ 心跳停了：所有数字都是冻结的，另一条横幅已经在说这件事
+    root = fresh()
+    write_hb(root, base_hb(live=True, ts=int(time.time()) - 400,
+                           event_types={}, last_gift_ts=0, last_danmaku_ts=0))
+    ga = call_rooms_endpoint(root)["rooms"][0].get("gift_activity") or {}
+    ok("心跳超过 120 秒 → verdict 为空（别和「没有心跳」重复报）",
+       ga.get("verdict") == "", repr(ga.get("verdict")))
+
+    # ④ 进程没在跑（status=stopped）也不报
+    root = fresh()
+    write_hb(root, base_hb(event_types={}, last_gift_ts=0, last_danmaku_ts=0))
+    ga = call_rooms_endpoint(root, running=False)["rooms"][0].get("gift_activity") or {}
+    ok("房间没在运行 → verdict 为空", ga.get("verdict") == "",
+       repr(ga.get("verdict")))
+
+    # ⑤ 反向对照：同样「在播 + 跑着 + 心跳新鲜」就必须报（上一条不是因为别的原因通过）
+    root = fresh()
+    write_hb(root, base_hb(event_types={}, last_gift_ts=0, last_danmaku_ts=0))
+    ga = call_rooms_endpoint(root)["rooms"][0].get("gift_activity") or {}
+    ok("**在播 + 运行中 + 心跳新鲜 + 零事件 → 必须报 no_events**",
+       ga.get("verdict") == "no_events", repr(ga.get("verdict")))
+
+    # ── [10] 结构 ────────────────────────────────────────────────
+    print("[10] 结构：门禁条件都在")
+    src2 = (ROOT / "app/web/server.py").read_text(encoding="utf-8")
+    ok("门禁要求 live is True", "live_now is True" in src2)
+    ok("门禁要求 status running", 'r.get("status") == "running"' in src2)
+    ok("门禁排除 needs_login", 'r.get("auth_status") != "needs_login"' in src2)
+    ok("门禁排除 waiting_login", 'hb.get("waiting_login")' in src2)
+    ok("门禁要求心跳新鲜", "hb_age < 120" in src2)
+    ok("门禁在判定之前（不是事后覆盖）",
+       src2.index("expect_data = (") < src2.index('gift_activity["verdict"] = "no_events"'))
 
     print()
     if FAILS:

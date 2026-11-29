@@ -40,7 +40,7 @@ import uvicorn
 from bilibili_api import live
 
 from app import tzutil
-from app.config import ConfigError, DEFAULT_ROOMS_DIR, atomic_write_text
+from app.config import ConfigError, DEFAULT_ROOMS_DIR, atomic_write_text, norm_path
 from app.danmaku_xml import MAX_XML_BYTES as _MAX_XML_BYTES
 from app.process_manager import start_room, stop_room, restart_room, room_status, clean_room, clean_room_async, set_rooms_base_dir, start_room_async, stop_room_async, restart_room_async, start_periodic_log_cleanup, register_periodic_task, cleanup_all_stale_pidfiles, last_exit_code
 from app.version import get_version, get_version_display
@@ -3693,14 +3693,32 @@ async def api_list_rooms(request: Request):
             gift_activity["gift_event_types"] = gift_like
             gift_age = gift_activity["last_gift_age_seconds"]
             danmaku_age = gift_activity["last_danmaku_age_seconds"]
-            if not ets and gift_age < 0 and danmaku_age < 0:
-                # 连心跳事件都没收到过：连接层面就没打通
+            # ── 只有「机器人**本来就应该在收数据**」时才对这个下结论 ──
+            # 这三条门禁缺一条就是误报，而误报比漏报更伤：用户一旦学会无视横幅，
+            # 真正要紧的「凭证失效 / 写不进库」也会被一起无视。
+            #   ① 必须真的在播（live=True）。没开播时压根不该连弹幕，
+            #      「一件事件都没收到」是正常的 —— 一天里大部分时间都是这个状态。
+            #   ② 不能是在等扫码。那时 `auth_status=needs_login`，
+            #      界面上已经有「请去扫码」的红条了，再说「连接没打通」是自相矛盾的误导。
+            #   ③ 心跳必须新鲜。心跳停了说明机器人不动了，
+            #      这时所有计数都是冻结的，另一条横幅已经在说这件事。
+            expect_data = (
+                live_now is True
+                and r.get("status") == "running"
+                and r.get("auth_status") != "needs_login"
+                and not hb.get("waiting_login")
+                and hb_age is not None and hb_age < 120
+            )
+            if not expect_data:
+                gift_activity["verdict"] = ""
+            elif not ets and gift_age < 0 and danmaku_age < 0:
+                # 在播，但连心跳事件都没收到过：连接层面就没打通
                 gift_activity["verdict"] = "no_events"
             elif ets and not gift_like and (gift_age < 0 or gift_age >= 600):
                 # 有事件在流（说明连接是通的），但一个礼物类事件都没见过
                 gift_activity["verdict"] = "no_gift_events"
             elif gift_age >= 900:
-                # 收到过礼物，但已经 15 分钟没新的了（配合 live=True 才有意义）
+                # 收到过礼物，但已经 15 分钟没新的了
                 gift_activity["verdict"] = "gift_stale"
             else:
                 gift_activity["verdict"] = ""
@@ -3748,10 +3766,45 @@ async def api_list_rooms(request: Request):
             hb_fail_age = -1
         if hb_fail_streak > 0 and 0 <= hb_fail_age < 900:
             r["heartbeat_write_issue"] = {"streak": hb_fail_streak, "age": hb_fail_age}
+        # ── 配置与运行中的机器人不同步 ────────────────────────────────
+        # WebUI 每次请求都重新读 config.yaml，而机器人用的是**启动时的快照**。
+        # 用户改了 `storage.sqlite_path` / `account_uid` / `room_display_id`
+        # 之后不重启，两边就各看各的：
+        #   - 库路径变了 → 界面立刻改读新文件（不存在）→ 统计全 0，
+        #     而机器人还在写旧库、一切正常。实测确认过这条。
+        #   - 账号变了 → 机器人还在用旧账号发弹幕，界面显示的是新账号。
+        #   - 直播号变了 → 机器人连的是旧直播间。
+        # 这三种都不报错、不写日志，用户只能看到「统计是 0 / 设置没生效」。
+        if r.get("status") == "running" and hb_age is not None and hb_age < 120:
+            drift: list[str] = []
+            hb_db = str(hb.get("db_path") or "")
+            if hb_db:
+                try:
+                    now_db = norm_path(_room_db_path(rid))
+                except Exception:  # noqa: BLE001
+                    now_db = ""
+                if now_db and norm_path(hb_db) != now_db:
+                    drift.append("db_path")
+            hb_acc = str(hb.get("account_uid") or "")
+            cfg_acc = str(r.get("account_uid") or "")
+            # 空串不算漂移：老心跳没有这个字段，或者本来就没绑账号
+            if hb_acc and cfg_acc and hb_acc != cfg_acc:
+                drift.append("account_uid")
+            try:
+                hb_room = int(hb.get("room_display_id") or 0)
+                cfg_room = int(r.get("room_display_id") or 0)
+            except Exception:  # noqa: BLE001
+                hb_room = cfg_room = 0
+            if hb_room and cfg_room and hb_room != cfg_room:
+                drift.append("room_display_id")
+            if drift:
+                r["config_drift"] = {"fields": drift}
         if r.get("status") == "running" and r["auth_status"] == "needs_login":
             r["status_note"] = "运行中（等待重新登录）"
         elif r.get("status") == "running" and r.get("stale_heartbeat"):
             r["status_note"] = f"运行中但已 {r['stale_heartbeat']} 秒没有心跳（可能已经卡死）"
+        elif r.get("status") == "running" and r.get("config_drift"):
+            r["status_note"] = "运行中（配置已改，需要重启）"
         elif r.get("status") == "running" and r.get("heartbeat_write_issue"):
             r["status_note"] = "运行中（心跳写入曾失败）"
         elif r.get("status") == "running" and r.get("live_issue"):
@@ -7380,6 +7433,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
                     请把这段提示和房间日志发给我，我按计数判断是哪一类丢了。
                 </span>
             </div>
+        </div>
+
+        <!-- 配置改了但机器人还在用旧设置（WebUI 与机器人两套事实来源） -->
+        <div v-if="selectedRoom && selectedRoom.config_drift"
+             class="bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4 text-xs text-amber-900">
+            <div class="font-bold">⚠️ 配置已修改，但机器人还在用启动时的旧设置</div>
+            <div class="mt-1">
+                不一致的地方：
+                <b v-if="selectedRoom.config_drift.fields.includes('db_path')">数据库路径</b>
+                <b v-if="selectedRoom.config_drift.fields.includes('account_uid')">B站账号</b>
+                <b v-if="selectedRoom.config_drift.fields.includes('room_display_id')">直播间号</b>
+            </div>
+            <div class="mt-1">
+                <span v-if="selectedRoom.config_drift.fields.includes('db_path')">
+                    界面现在读的是<b>新</b>数据库，而机器人还在往<b>旧</b>数据库里记 ——
+                    所以这里的统计可能是 0，但机器人其实一直在正常工作。重启后两边才会一致。
+                </span>
+                <span v-if="selectedRoom.config_drift.fields.includes('room_display_id')">
+                    机器人连的还是<b>旧直播间</b>，礼物/弹幕都来自旧的房间。
+                </span>
+                <span v-if="selectedRoom.config_drift.fields.includes('account_uid')">
+                    机器人发弹幕用的还是<b>旧账号</b>。
+                </span>
+            </div>
+            <div class="mt-1">点下面的「重启」即可让新配置生效。</div>
         </div>
 
         <!-- 心跳自己写失败过（界面看到的是冻结的旧值，用户会以为机器人卡死） -->

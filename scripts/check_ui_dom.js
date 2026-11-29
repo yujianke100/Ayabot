@@ -761,6 +761,52 @@ print("seeded", db)
     check('**先出现、再自己消失**（不残留旧状态）', liveIssueShown && liveIssueCleared,
       `shown=${liveIssueShown} cleared=${liveIssueCleared}`);
 
+    // 配置漂移：界面读新库、机器人写旧库 → 统计可能是 0，但机器人是正常的
+    roomsStub = buildRooms({
+      config_drift: { fields: ['db_path', 'account_uid'] },
+      status_note: '运行中（配置已改，需要重启）',
+    });
+    let driftShown = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('机器人还在用启动时的旧设置')
+            && t.includes('数据库路径')
+            && t.includes('B站账号')
+            && t.includes('统计可能是 0')
+            && t.includes('运行中（配置已改，需要重启）');
+      })()`, 30000, 'config_drift 红条');
+      driftShown = true;
+    } catch { /* 记失败 */ }
+    check('配置不同步：点明是哪几个字段 + 解释「统计可能是 0」', driftShown);
+
+    // 只改直播号时只说直播号那条（不许把三句都渲染出来）
+    roomsStub = buildRooms({
+      config_drift: { fields: ['room_display_id'] },
+      status_note: '运行中（配置已改，需要重启）',
+    });
+    let driftOnlyRoom = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('机器人连的还是')
+            && !t.includes('统计可能是 0')
+            && !t.includes('发弹幕用的还是');
+      })()`, 30000, 'config_drift 单字段');
+      driftOnlyRoom = true;
+    } catch { /* 记失败 */ }
+    check('只改直播号时只解释直播号（不把三句都倒出来）', driftOnlyRoom);
+
+    roomsStub = null;
+    let driftCleared = false;
+    try {
+      await waitFor(cdp, `!document.body.innerText.includes('机器人还在用启动时的旧设置')`,
+        30000, 'config_drift 消失');
+      driftCleared = true;
+    } catch { /* 记失败 */ }
+    check('**重启后这条会自己消失**', driftShown && driftCleared,
+      `shown=${driftShown} cleared=${driftCleared}`);
+
     // 心跳写入失败：界面上的数字全是冻结的旧值，用户会以为机器人卡死。
     roomsStub = buildRooms({
       heartbeat_write_issue: { streak: 4, age: 25 },
