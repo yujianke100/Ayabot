@@ -77,26 +77,91 @@ def _rooms_dir_path() -> Path:
     return _get_rooms_dir() / "rooms"
 
 
+#: 「心跳还算新鲜」的阈值：Bot 每 15 秒写一次心跳，90 秒没更新基本就死了。
+_PIDFILE_HB_FRESH = 90.0
+
+
+def _pidfile_owner_is_live(d: Path, pid: Optional[int]) -> tuple[bool, str]:
+    """pidfile 指向的 Bot 现在**还活着吗**。返回 (是否活着, 原因)。
+
+    为什么不只靠 `os.kill(pid, 0)`：Windows 上这个调用对**刚退出的进程**
+    仍然返回成功（内核还留着进程对象），实测：子进程 `wait()` 之后立刻
+    `os.kill(pid, 0)` 依然不抛异常。于是「Bot 崩了」会被判成「活着」，
+    房间永远显示运行中、自动启动永远跳过它 —— 换成了一个更糟的死锁。
+
+    所以用两个**互相独立**的信号：
+      - 心跳 `bot_status.json` 里的 `pid` 必须和 pidfile 里的一致（防 PID 复用）；
+      - 心跳 `ts` 必须在 `_PIDFILE_HB_FRESH` 秒内（防「刚崩」的假阳性）。
+    两个都满足才认为活着。剩下的唯一漏洞是「Bot 活着但连续 90 秒没写心跳」，
+    那种情况本来就该重启，而守护进程也会在 180 秒无心跳时接管。
+    """
+    if not pid:
+        return False, "pidfile 内容不可解析"
+    try:
+        hb = json.loads((d / "bot_status.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        hb = None
+    if not isinstance(hb, dict):
+        return False, "没有心跳文件"
+    try:
+        hb_pid = int(hb.get("pid") or 0)
+        hb_ts = float(hb.get("ts") or 0)
+    except (TypeError, ValueError):
+        return False, "心跳字段不可解析"
+    if hb_pid != pid:
+        return False, f"心跳 pid={hb_pid} 与 pidfile={pid} 不一致（PID 复用或残留）"
+    age = time.time() - hb_ts
+    if hb_ts <= 0 or age > _PIDFILE_HB_FRESH:
+        return False, f"心跳已 {int(age)}s 未更新"
+    if not _pid_alive(pid):
+        return False, "进程已退出"
+    return True, f"pid={pid} 心跳 {int(age)}s 前"
+
+
 def cleanup_all_stale_pidfiles() -> int:
-    """扫描 rooms/ 目录，清理所有残留的 bot.pid 和 bot.lock 文件。
-    
-    在容器/服务重启时调用，确保旧会话的 PID 文件不会导致状态误判。
-    返回清理的文件总数。
+    """扫描 rooms/ 目录，清理**已经死掉的**进程留下的 bot.pid / bot.lock。
+
+    名字里有 stale，但以前它**无条件删除所有 pidfile** —— 这是「统计翻倍」
+    的一条真实路径：
+
+      WebUI 重启（`web_serve.py` 被 systemd/nohup 重拉、或开发模式下关掉窗口）
+      → 房间 Bot 是它的**子进程**，父进程死了子进程照样活着（Linux 上不会被带走）
+      → 新进程 3 秒后跑这个函数，把还活着的 Bot 的 pidfile 删了
+      → `_is_running()` 看不到 pidfile → 判定房间「已停止」
+      → `_auto_start_rooms()` 再起一个 Bot
+      → **同一个直播间两个 Bot**：礼物记两遍、弹幕回两遍，而且旧 Bot 谁也停不掉
+        （界面上「停止」只会杀新那个）。
+
+    现在只在「确实活着」时才保留，判据见 `_pidfile_owner_is_live()`。
     """
     rooms_dir = _rooms_dir_path()
     if not rooms_dir.exists():
         return 0
     cleaned = 0
+    kept_live = 0
     for d in rooms_dir.iterdir():
         if not d.is_dir():
             continue
         pidf = d / "bot.pid"
         if pidf.exists():
+            pid: Optional[int] = None
+            try:
+                pid = int(pidf.read_text(encoding="utf-8").strip() or 0) or None
+            except (ValueError, OSError):
+                pid = None
+            alive, why = _pidfile_owner_is_live(d, pid)
+            if alive:
+                kept_live += 1
+                logger.info("room %s 的 Bot 仍活着（%s），保留 pidfile 不重复启动",
+                            d.name, why)
+                continue
+            logger.debug("room %s 清理残留 pidfile：%s", d.name, why)
             try:
                 pidf.unlink()
                 cleaned += 1
             except OSError as exc:
                 logger.warning("cleanup pidfile %s failed: %s", pidf, exc)
+        # lock 文件从来没有真正的持有者（没人创建它），残留就直接删
         lockf = d / "bot.lock"
         if lockf.exists():
             try:
@@ -104,8 +169,9 @@ def cleanup_all_stale_pidfiles() -> int:
                 cleaned += 1
             except OSError as exc:
                 logger.warning("cleanup lockfile %s failed: %s", lockf, exc)
-    if cleaned:
-        logger.info("cleaned %d stale pid/lock files from %s", cleaned, rooms_dir)
+    if cleaned or kept_live:
+        logger.info("cleaned %d stale pid/lock files from %s (kept %d live bots)",
+                    cleaned, rooms_dir, kept_live)
     return cleaned
 
 

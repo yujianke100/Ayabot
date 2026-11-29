@@ -846,6 +846,30 @@ def atomic_write_text(path: str | Path, text: str, backup: bool = False) -> None
             pass
 
 
+#: 界面回传密钥时的掩码。前端拿到的是 `********`，原样 POST 回来表示「没改」。
+#: **绝不能把它当真实值写进配置文件** —— 那会把用户的密钥永久替换成 8 个星号，
+#: 而且界面上显示的还是掩码，用户根本看不出已经被改坏了。
+_SECRET_MASK = "********"
+#: 会被掩码回传的字段名（出现在可写段里时，值等于掩码就不写）。
+_SECRET_KEYS = frozenset({"api_key", "api_token", "password", "sessdata",
+                          "bili_jct", "buvid3", "ac_time_value"})
+
+
+def _drop_masked_secrets(section: dict[str, Any]) -> dict[str, Any]:
+    """把「值仍是掩码」的密钥字段从待写入内容里去掉。
+
+    真实踩到的路径：**非管理员**打开房间「机器人配置」→ 后端按角色把
+    `llm.api_key` 脱敏成 `********` → 前端 `saveRoomConfig()` 把整个对象原样
+    POST 回来 → 这里以前直接 `_section(existing, "llm").update(raw["llm"])`
+    → **磁盘上的 api_key 变成 `********`**，这个房间的 AI 回复从此失效，
+    而界面上一切正常（显示的就是 `********`）。
+    """
+    if not isinstance(section, dict):
+        return section
+    return {k: v for k, v in section.items()
+            if not (k in _SECRET_KEYS and isinstance(v, str) and v.strip() == _SECRET_MASK)}
+
+
 def _section(cfg: dict[str, Any], name: str) -> dict[str, Any]:
     """取出 cfg[name]，不是 dict 就换成空 dict 并写回。
 
@@ -894,13 +918,13 @@ def update_config_from_dict(raw: dict[str, Any], cfg_path: str) -> bool:
         if "room_name" in raw:
             existing["room_name"] = raw["room_name"]
         if "web_ui" in raw:
-            _section(existing, "web_ui").update(raw["web_ui"])
+            _section(existing, "web_ui").update(_drop_masked_secrets(raw["web_ui"]))
         if "keyword_reply" in raw:
             _section(existing, "features")["keyword_reply"] = raw["keyword_reply"]
         if "custom_fortunes" in raw:
             existing["custom_fortunes"] = raw["custom_fortunes"]
         if "llm" in raw:
-            _section(existing, "llm").update(raw["llm"])
+            _section(existing, "llm").update(_drop_masked_secrets(raw["llm"]))
         if "runtime" in raw:
             _section(existing, "runtime").update(raw["runtime"])
 
