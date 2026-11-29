@@ -1563,6 +1563,24 @@ async def _auth_middleware(request: Request, call_next):
             )
             return JSONResponse({"error": "forbidden"}, status_code=403)
 
+        # 1b) **查询参数里的 room_id 也要过同一道闸**。
+        # 路径 ACL 只看得见 `/api/rooms/{id}/...`，而有些端点把房间号放在
+        # `?room_id=` 上（`/api/danmaku_log`、`/api/external/*`）。实测：
+        # `allowed_rooms=[A]` 的主播账号访问 `/api/danmaku_log?room_id=B`
+        # 直接拿到 B 房间的弹幕 —— 房间 ACL 对这条路完全不生效（IDOR）。
+        qs_room = request.query_params.get("room_id", "")
+        if qs_room:
+            if not _valid_ident(qs_room):
+                logger.warning("ACL deny: 查询参数 room_id 非法 %r (%s %s)",
+                               qs_room, method, path)
+                return JSONResponse({"error": "invalid room id"}, status_code=400)
+            if qs_room not in allowed_set:
+                logger.warning(
+                    "ACL deny: user=%s 查询参数 room=%s path=%s (allowed=%s)",
+                    username, qs_room, path, allowed,
+                )
+                return JSONResponse({"error": "forbidden"}, status_code=403)
+
         # 2) 写操作默认拒绝，只放行明确白名单
         if method in ("POST", "PUT", "PATCH", "DELETE"):
             permitted = (suffix in _USER_ROOM_MUTATIONS) if m \
@@ -1622,7 +1640,12 @@ async def api_login(request: Request):
         else:
             _login_record_fail(client_ip, username)
             return JSONResponse({"error": "wrong credentials"}, status_code=403)
-    elif AUTH_USER and username == AUTH_USER and password == AUTH_PASS:
+    # 空密码一律不许登录：配置里 `web_ui.password: ""`（用户手改配置、
+    # 或者从别处拷来一份没填密码的 config.yaml）时，`password == AUTH_PASS`
+    # 会退化成 `"" == ""` —— 知道用户名就能进管理员。和外部 API 的
+    # 「空 token 通过」是同一类错误：**空 secret 必须当成「没配置」，不是「匹配」**。
+    elif (AUTH_USER and AUTH_PASS
+          and username == AUTH_USER and password == AUTH_PASS):
         # 兼容旧配置（config.yaml 中的账号密码）
         role = "admin"
         allowed_rooms = []
@@ -5714,8 +5737,25 @@ def _danmaku_clear_blocking(db_path: Path, date_from: str, date_to: str) -> int:
 
 
 @app.get("/api/danmaku_log")
-async def api_get_danmaku_log(room_id: str = "", limit: int = 50, offset: int = 0,
-                              date_from: str = "", date_to: str = "", asc: int = 1):
+async def api_get_danmaku_log(request: Request, room_id: str = "", limit: int = 50,
+                              offset: int = 0, date_from: str = "", date_to: str = "",
+                              asc: int = 1):
+    """弹幕记录（按房间）。
+
+    `room_id` 是**查询参数**，不在路径里 —— 中间件的房间 ACL 只看路径，
+    所以这里必须自己判。实测过：一个 `allowed_rooms` 只有 A 的主播账号，
+    `GET /api/danmaku_log?room_id=B` 能读到 B 房间的完整弹幕
+    （`../rooms/B` 这种穿越也通）。非管理员只允许查自己名下的房间，
+    管理员省略 room_id 时仍然读全局库。
+    """
+    if room_id and not _valid_ident(room_id):
+        return JSONResponse({"error": "invalid room id"}, status_code=400)
+    _, role, allowed = _get_current_role(request)
+    if role != "admin":
+        if not room_id or room_id not in set(allowed or []):
+            logger.warning("ACL deny: 查询参数 room_id=%r 不在本人房间列表 %s 内",
+                           room_id, allowed)
+            return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         db_path = _room_db_path(room_id) if room_id else Path(_DB_PATH)
         if not db_path.exists():
@@ -5789,17 +5829,34 @@ async def api_room_danmaku_clear_dates(room_id: str, date_from: str = "", date_t
 def _verify_api_token(request: Request) -> bool:
     """验证外部 API Token（支持全局和按房间两种模式）。"""
     token = request.query_params.get("token", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
+    token = str(token or "").strip()
 
-    # 1. 先检查全局 token
-    if _API_TOKEN and token == _API_TOKEN:
+    # **空 token 一律拒绝**。这一条曾经没有，后果是实打实的鉴权绕过：
+    # 房间配置里 `api_enabled: true` 但 `api_token` 是空（用户手改 config.yaml、
+    # 或者从旧版本带过来的配置），下面的比较就退化成 `"" == ""` → 任何人
+    # 只要知道直播间号（公开信息）就能 `GET /api/external/ranking?room_id=X`
+    # 读到该房间的完整统计与盈亏。实测过：不带 token 也返回 200。
+    # 同理，`?token=` 这种显式空值也必须挡在门外。
+    if not token:
+        return False
+
+    # 1. 先检查全局 token（常量时间比较，避免逐字节时序侧信道）
+    if _API_TOKEN and secrets.compare_digest(str(_API_TOKEN), token):
         return True
 
     # 2. 如果传了 room_id，检查该房间的 token
     room_id = request.query_params.get("room_id", "")
     if room_id:
+        # room_id 会被拼成文件路径（rooms/<id>/config.yaml），而且它来自
+        # **查询参数**，路径中间件的 `_m_room` 完全看不到。不校验的话
+        # `?room_id=../rooms/B` 会让 token 检查去读 B 的配置（实测能通过）。
+        if not _valid_ident(room_id):
+            return False
         raw = _load_room_raw_config(room_id)
         web_ui = _cfg_dict(raw.get("web_ui"))
-        if web_ui.get("api_enabled") and web_ui.get("api_token") == token:
+        expected = str(web_ui.get("api_token") or "")
+        # expected 必须非空：否则「开启了 API 但没设密钥」= 人人可读
+        if web_ui.get("api_enabled") and expected and secrets.compare_digest(expected, token):
             return True
 
     return False
@@ -5824,6 +5881,11 @@ async def api_external_user_stats(
     """
     if not _verify_api_token(request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
+    # room_id 直接进 `_room_db_path()` 拼路径。`_verify_api_token` 里已经拒了
+    # 非法标识符，这里再显式给一个 400 —— 免得以后有人改了 token 校验
+    # 就把路径穿越的口子重新打开（这条参数**不在**路径里，中间件看不见）。
+    if room_id and not _valid_ident(room_id):
+        return JSONResponse({"error": "invalid room id"}, status_code=400)
 
     if not uid:
         return JSONResponse({"error": "uid is required"}, status_code=400)
@@ -6124,7 +6186,13 @@ async def api_external_generate_key(request: Request):
 
 @app.post("/api/external/clear_key")
 async def api_external_clear_key():
-    """清空 API Key（禁用外部查询）。"""
+    """清空**全局** API Key（房间级密钥要各自单独关）。
+
+    以前返回的是「API Key 已清空，外部查询已禁用」—— 这句话是假的：
+    房间可以在「房间 → API」里各自开启外部查询，那里的 token 与全局 key
+    无关，这里一个字节都没动。用户以为已经关死了，实际上别人拿着房间 token
+    照样能读。现在如实回答：还开着几个房间、要不要去关。
+    """
     global _API_TOKEN
 
     _API_TOKEN = ""
@@ -6139,11 +6207,27 @@ async def api_external_clear_key():
             backup=True,
         )
         logger.info("api_token cleared")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.warning("failed to clear api_token: %s", exc)
         return JSONResponse({"error": f"清空失败: {exc}"}, status_code=500)
 
-    return {"ok": True, "message": "API Key 已清空，外部查询已禁用"}
+    # 数一下还有哪些房间开着外部查询（它们的密钥是独立的）
+    still_on: list[str] = []
+    for room in _list_rooms_from_disk():
+        rid = str(room.get("room_id") or "")
+        if not rid:
+            continue
+        raw = _load_room_raw_config(rid)
+        wui = _cfg_dict(raw.get("web_ui"))
+        if wui.get("api_enabled") and str(wui.get("api_token") or ""):
+            still_on.append(rid)
+
+    if still_on:
+        msg = (f"全局 Key 已清空，但还有 {len(still_on)} 个房间单独开着外部查询"
+               f"（{'、'.join(still_on[:5])}）—— 要彻底关闭请到各房间的「API」里逐个关掉")
+    else:
+        msg = "全局 Key 已清空，且没有任何房间单独开启外部查询"
+    return {"ok": True, "message": msg, "rooms_with_api": still_on}
 
 
 def _external_ranking_blocking(db_path: Path, period, gift_type, limit) -> dict:
@@ -6244,6 +6328,8 @@ async def api_external_ranking(
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not room_id:
         return JSONResponse({"error": "room_id is required"}, status_code=400)
+    if not _valid_ident(room_id):
+        return JSONResponse({"error": "invalid room id"}, status_code=400)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
@@ -6330,6 +6416,8 @@ async def api_external_room_stats(
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     if not room_id:
         return JSONResponse({"error": "room_id is required"}, status_code=400)
+    if not _valid_ident(room_id):
+        return JSONResponse({"error": "invalid room id"}, status_code=400)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
@@ -8146,6 +8234,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
                 </p>
 
                 <template v-if="roomApiEnabled">
+                    <!-- 开启了但密钥为空：服务端现在**一律拒绝**空 token，
+                         所以这个状态下「已开启」是骗人的 —— 外部查询其实全 401。
+                         以前这种配置还会退化成「人人可读」（空 == 空）。 -->
+                    <div v-if="!roomApiFullKey"
+                         class="bg-red-50 border border-red-200 rounded-lg p-2 mb-2 text-xs text-red-700">
+                        ⚠️ <strong>没有密钥，外部查询实际不可用</strong>（服务端拒绝空密钥的请求）。
+                        点下面的「重新生成密钥」即可。
+                    </div>
                     <!-- API 地址 -->
                     <label class="text-xs text-gray-500 mt-3 block">API 地址
                         <div class="flex items-center mt-1">
