@@ -302,7 +302,7 @@ class StatsStore:
         if self._fix_guard_start_time_unit():
             _GUARD_UNIT_MIGRATED.add(key)
 
-    def _fix_guard_start_time_unit(self) -> dict[str, int]:
+    def _fix_guard_start_time_unit(self) -> bool:
         """把历史上写成**毫秒**的上舰 `start_time` 迁移成秒。
 
         以前录播 XML 导入用的是 `rec.ts * 1000`，而实时链路用 B站 的秒值。

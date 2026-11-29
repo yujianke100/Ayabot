@@ -170,10 +170,13 @@ def main() -> int:
                 self.logger = logging.getLogger("bili-live-robot")
 
             async def run(self) -> None:
-                # 机器人自己的日志 + 弹幕库的日志，都必须落到房间文件里
+                # 机器人自己的日志 + 弹幕库的日志，都必须落到房间文件里。
+                # 睡够验证窗口（`_START_VERIFY_SECONDS`）：同进程启动现在会等
+                # 1.5 秒确认「真的活着」，0.05 秒就返回的假机器人会被判成
+                # 「启动后立即退出」（那是对的行为，夹具得跟上）。
                 self.logger.info("假机器人跑起来了")
                 logging.getLogger("LiveDanmaku_8888888888").info("连接已就绪")
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(3.0)
 
             async def shutdown(self) -> None:
                 pass
@@ -189,6 +192,9 @@ def main() -> int:
                 pass
 
             async def stop(self) -> None:
+                pass
+
+            def cancel_refresh_now(self) -> None:
                 pass
 
             def write_status(self, *a, **k) -> None:

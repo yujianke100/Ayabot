@@ -124,7 +124,9 @@ def main() -> int:
             async def run(self) -> None:
                 import logging
                 logging.getLogger("bili-live-robot").info("中文路径下的机器人启动")
-                await asyncio.sleep(0.05)
+                # 睡够同进程启动的验证窗口（`_START_VERIFY_SECONDS` = 1.5s），
+                # 否则会被判成「启动后立即退出」而这条断言变成假失败。
+                await asyncio.sleep(3.0)
 
             async def shutdown(self) -> None:
                 pass
@@ -140,6 +142,9 @@ def main() -> int:
                 pass
 
             async def stop(self) -> None:
+                pass
+
+            def cancel_refresh_now(self) -> None:
                 pass
 
             def write_status(self, *a, **k) -> None:

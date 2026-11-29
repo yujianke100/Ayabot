@@ -1,0 +1,262 @@
+"""启动必须「验证过真的活着」，崩溃必须收掉凭证刷新循环。
+
+两个连着用户反馈的真实缺陷（冻结 exe 模式 = 绝大多数 Windows 用户）：
+
+[A] `start_bot_in_process()` 建完 Task 立刻 `return True`。
+    子进程模式 `start_room()` 有 `_START_VERIFY_SECONDS = 1.5` 的验证窗口，
+    同进程模式**一个都没有**。于是 `prepare_credential()` 抛异常、`LiveRobot.run()`
+    立刻崩这类情况，`/api/rooms/{id}/start` 与 `/restart` 都返回
+    200 `{"ok": true, "status": "running"}` —— 用户看到「已启动」，刷新一下是
+    「已停止」，而且永远不知道原因（真正的原因一直躺在 bot_error.json 里没人读）。
+
+[B] Bot 崩溃后 `_inproc_bots[room_id]` 里的 entry 不会消失，再次启动是**覆盖式赋值**
+    → 上一轮 `AuthManager` 连同它的 `_refresh_loop` 被丢在后台。实测连点三次「启动」
+    攒出 3 个存活刷新循环，每个每 5 分钟刷同一个 B站 凭证。刷新是**轮换**语义，
+    多个循环互相把对方的 cookie 作废 → 「刚才还好好的，现在又说登录失效」。
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+FAILS: list[str] = []
+SCRATCH = Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / "check_start_verify"
+ROOM = "2999999666"
+
+
+def ok(label: str, cond: bool, extra: str = "") -> None:
+    if cond:
+        print(f"  ok   {label}")
+    else:
+        FAILS.append(label)
+        print(f"  FAIL {label}" + (f"  [{extra}]" if extra else ""))
+
+
+def build_room(room_id: str = ROOM) -> None:
+    if SCRATCH.exists():
+        shutil.rmtree(SCRATCH, ignore_errors=True)
+    d = SCRATCH / "rooms" / room_id
+    (d / "data").mkdir(parents=True, exist_ok=True)
+    (SCRATCH / "accounts").mkdir(parents=True, exist_ok=True)
+    (d / "config.yaml").write_text(
+        "room_display_id: {rid}\n"
+        "anchor_uid: 1\n"
+        "account_uid: 1\n"
+        "credential:\n  sessdata: 'x'\n  bili_jct: 'y'\n  buvid3: ''\n  dedeuserid: '1'\n"
+        "storage:\n  sqlite_path: data/bot.db\n"
+        "runtime:\n  timezone: Asia/Shanghai\n  log_level: INFO\n"
+        "auth:\n  credential_store_path: accounts/cred.json\n  refresh_interval_seconds: 300\n"
+        "features: {{}}\n".format(rid=room_id), encoding="utf-8")
+
+
+def live_refresh_loops() -> int:
+    me = asyncio.current_task()
+    n = 0
+    for t in asyncio.all_tasks():
+        if t is me or t.done():
+            continue
+        try:
+            if t.get_coro().__qualname__.endswith("_refresh_loop"):
+                n += 1
+        except Exception:  # noqa: BLE001
+            pass
+    return n
+
+
+async def scenario() -> None:
+    import app.process_manager as pm
+    from app import auth as A
+    from app import bot as B
+
+    pm.set_rooms_base_dir(str(SCRATCH))
+    real_prepare = A.AuthManager.prepare_credential
+    real_run = B.LiveRobot.run
+
+    async def fake_prepare(self):
+        from bilibili_api.utils.network import Credential
+        return Credential(sessdata="x", bili_jct="y", buvid3=None, dedeuserid="1")
+
+    async def boom_run(self):
+        raise RuntimeError("模拟 LiveRobot.run() 立刻崩溃")
+
+    async def quiet_run(self):
+        await asyncio.sleep(3600)
+
+    A.AuthManager.prepare_credential = fake_prepare
+    try:
+        # ── [1] 启动即崩必须返回 False，并把原因写下来 ──
+        print("[1] 启动即崩 → 必须报失败（不能报「已启动」）")
+        build_room()
+        B.LiveRobot.run = boom_run
+        ok_start = await pm.start_bot_in_process(ROOM)
+        ok("start_bot_in_process() 返回 False", ok_start is False, repr(ok_start))
+        ok("room_status() 不是 running", pm.room_status(ROOM) != "running",
+           pm.room_status(ROOM))
+        err = SCRATCH / "rooms" / ROOM / "data" / "bot_error.json"
+        ok("bot_error.json 留下来（界面能说出原因）", err.exists())
+        reason = ""
+        if err.exists():
+            reason = str(json.loads(err.read_text(encoding="utf-8")).get("reason") or "")
+        ok("原因里带着异常原文（不是只有「启动失败」四个字）",
+           "模拟 LiveRobot.run() 立刻崩溃" in reason, reason[:80])
+        ok("失败后 entry 已摘掉",
+           ROOM not in pm._inproc_bots)
+        ok("失败后没有残留刷新循环", live_refresh_loops() == 0,
+           f"n={live_refresh_loops()}")
+
+        # ── [2] 正常运行必须返回 True ──
+        print("[2] Bot 活着 → 必须报成功")
+        build_room()
+        B.LiveRobot.run = quiet_run
+        ok_start2 = await pm.start_bot_in_process(ROOM)
+        ok("start_bot_in_process() 返回 True", ok_start2 is True, repr(ok_start2))
+        ok("room_status() == running", pm.room_status(ROOM) == "running",
+           pm.room_status(ROOM))
+        ok("存活刷新循环恰好 1 个", live_refresh_loops() == 1, f"n={live_refresh_loops()}")
+        await pm.stop_room_async(ROOM)
+        ok("停止后刷新循环归零", live_refresh_loops() == 0, f"n={live_refresh_loops()}")
+
+        # ── [3] 崩 → 启 → 崩 → 启：刷新循环不许累积 ──
+        print("[3] 反复崩溃后重启，凭证刷新循环不许累积")
+        build_room()
+        B.LiveRobot.run = boom_run
+        counts = []
+        for _ in range(3):
+            await pm.start_bot_in_process(ROOM)
+            await asyncio.sleep(0.2)
+            counts.append(live_refresh_loops())
+        ok("三次「启动即崩」后存活刷新循环 ≤ 1", max(counts) <= 1, str(counts))
+        ok("最后一次之后是 0", counts[-1] == 0, str(counts))
+
+        # ── [4] 崩溃发生在刷新循环起来之后 ──
+        # run() 崩溃时 prepare_credential + start_refresh_loop 都已经跑过，
+        # 所以这条专门验证 `_supervised_run` 的 finally 有没有 cancel 它。
+        # （[1]~[3] 里 prepare_credential 之后立刻崩，能抓到泄漏但抓不到单次遗留。）
+        print("[4] 崩溃发生在刷新循环起来之后，单次也不许留")
+        build_room()
+        B.LiveRobot.run = boom_run
+        await pm.start_bot_in_process(ROOM)
+        await asyncio.sleep(0.2)
+        ok("崩溃后 entry 不在（没有半截状态）", ROOM not in pm._inproc_bots)
+        ok("崩溃后刷新循环为 0（finally 收掉了）", live_refresh_loops() == 0,
+           f"n={live_refresh_loops()}")
+
+        # ── [5] 活得比验证窗口久，之后才崩 ──
+        # **这条是唯一能单独验证 finally 的**：验证窗口（1.5s）内崩的话，
+        # 启动方自己会把 entry 摘掉并 `auth.stop()`，于是「finally 有没有 cancel」
+        # 被掩盖掉了（实测：只把 finally 那行删掉，[1]~[4] 一条都不红）。
+        print("[5] 跑过验证窗口之后再崩，刷新循环一样要收掉")
+        build_room()
+
+        async def late_crash(self):
+            await asyncio.sleep(2.0)
+            raise RuntimeError("跑到一半才崩")
+
+        B.LiveRobot.run = late_crash
+        ok_late = await pm.start_bot_in_process(ROOM)
+        ok("验证窗口内没崩 → 报成功", ok_late is True, repr(ok_late))
+        ok("此时刷新循环 1 个", live_refresh_loops() == 1, f"n={live_refresh_loops()}")
+        await asyncio.sleep(1.2)          # 2.0s 处崩，现在应该已经结束了
+        ok("崩溃后刷新循环归零（finally 收掉了）", live_refresh_loops() == 0,
+           f"n={live_refresh_loops()}")
+
+        # ── [6] 上一轮遗留 entry 里的刷新循环必须被收掉 ──
+        # 直接构造「entry 还在、task 已死、auth 的刷新循环还活着」这个状态，
+        # 不依赖崩溃路径 —— 不然又被 [1]~[5] 的清理掩盖。
+        print("[6] 上一轮遗留的 entry（含活着的刷新循环）要被清掉")
+        build_room()
+        B.LiveRobot.run = quiet_run
+        from app.config import load_config
+        stale_auth = A.AuthManager(
+            load_config(str(SCRATCH / "rooms" / ROOM / "config.yaml")))
+        from bilibili_api.utils.network import Credential
+        stale_auth.start_refresh_loop(
+            Credential(sessdata="x", bili_jct="y", buvid3=None, dedeuserid="1"))
+        dead_task = asyncio.create_task(asyncio.sleep(0))
+        await asyncio.sleep(0.05)
+        pm._inproc_bots[ROOM] = ({}, stale_auth, dead_task)
+        ok("注入成功：死 entry + 1 个活刷新循环",
+           dead_task.done() and live_refresh_loops() == 1, f"n={live_refresh_loops()}")
+        ok_start6 = await pm.start_bot_in_process(ROOM)
+        ok("起得来", ok_start6 is True, repr(ok_start6))
+        ok("遗留的那个刷新循环被收掉（只剩新 Bot 自己的 1 个）",
+           live_refresh_loops() == 1, f"n={live_refresh_loops()}")
+        await pm.stop_room_async(ROOM)
+        ok("全停干净", live_refresh_loops() == 0, f"n={live_refresh_loops()}")
+    finally:
+        A.AuthManager.prepare_credential = real_prepare
+        B.LiveRobot.run = real_run
+        try:
+            await pm.stop_room_async(ROOM)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def structural() -> None:
+    pm_src = (ROOT / "app/process_manager.py").read_text(encoding="utf-8")
+    auth_src = (ROOT / "app/auth.py").read_text(encoding="utf-8")
+    srv_src = (ROOT / "app/web/server.py").read_text(encoding="utf-8")
+
+    print("[7] 两条启动路径都要有验证窗口")
+    ok("子进程路径仍用 _START_VERIFY_SECONDS", "_START_VERIFY_SECONDS" in pm_src)
+    ok("同进程路径也用了 _START_VERIFY_SECONDS",
+       pm_src.count("_START_VERIFY_SECONDS") >= 2,
+       f"出现 {pm_src.count('_START_VERIFY_SECONDS')} 次")
+    ok("同进程路径检查 task.done()",
+       re.search(r"if task\.done\(\):\s*\n\s*_inproc_bots\.pop", pm_src) is not None)
+    ok("旧注释「返回 True 表示已受理」不许回来",
+       "返回 True 表示已受理" not in pm_src)
+
+    print("[8] 刷新循环的清理点")
+    ok("AuthManager 有同步版 cancel_refresh_now", "def cancel_refresh_now(self)" in auth_src)
+    # 用 AST 看**函数体里有没有 Await 节点** —— 直接搜字符串会被注释/文档字符串里的
+    # "await" 骗到（第一版就是这么红的）。
+    import ast as _ast
+
+    _tree = _ast.parse(auth_src)
+    _fn = next((n for n in _ast.walk(_tree)
+                if isinstance(n, _ast.FunctionDef) and n.name == "cancel_refresh_now"), None)
+    _has_await = _fn is not None and any(isinstance(x, _ast.Await) for x in _ast.walk(_fn))
+    ok("cancel_refresh_now 的函数体里没有 await（finally 里不能 await）",
+       _fn is not None and not _has_await, f"fn={_fn is not None} await={_has_await}")
+    ok("cancel_refresh_now 只 cancel、不置空（留给 stop() 去 await）",
+       _fn is not None and "self._refresh_task = None" not in _ast.unparse(_fn))
+    ok("_supervised_run 的 finally 调用 cancel_refresh_now",
+       re.search(r"finally:.*?cancel_refresh_now\(\)", pm_src, re.S) is not None)
+    ok("启动前清理上一轮 entry",
+       re.search(r"stale = _inproc_bots\.pop\(room_id, None\)", pm_src) is not None)
+
+    print("[9] 失败必须报到界面上（不能 200 + ok:true）")
+    ok("_read_bot_error_reason 存在且不删除文件",
+       "def _read_bot_error_reason" in pm_src
+       and "unlink" not in pm_src.split("def _read_bot_error_reason")[1].split("\ndef ")[0])
+    ok("/start 用真实原因拼 500",
+       re.search(r'def api_start_room.*?"启动失败：\{detail\}"', srv_src, re.S) is not None)
+    ok("/restart 用真实原因拼 500",
+       re.search(r'def api_restart_room.*?"重启失败：\{detail\}"', srv_src, re.S) is not None)
+
+
+def main() -> int:
+    asyncio.run(scenario())
+    structural()
+    print()
+    if FAILS:
+        print(f"FAIL {len(FAILS)} 项：")
+        for f in FAILS:
+            print("  -", f)
+        return 1
+    print("START VERIFICATION OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

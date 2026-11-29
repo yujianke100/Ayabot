@@ -301,6 +301,23 @@ class AuthManager:
             await self._refresh_task
         self._refresh_task = None
 
+    def cancel_refresh_now(self) -> None:
+        """**同步**取消刷新循环，用于「Bot 崩溃」的 finally。
+
+        崩溃路径不能 `await`：`_supervised_run` 的 finally 可能正处在
+        CancelledError 展开过程中，任何 `await` 都会立刻再抛一次 CancelledError，
+        刷新循环就永远留着。
+
+        留给后果：一个 `AuthManager` 的刷新循环每 `refresh_interval_seconds`
+        调一次 `cred.refresh()`，而 B站 的 cookie 刷新是**轮换**的 ——
+        多个循环同时刷同一个账号会互相作废，用户看到的就是
+        「明明能用的登录凭证，过一会儿又说失效了」。所以这里只 cancel 不 await，
+        `_refresh_task` 故意保留，让后续 `stop()` 还能 await 它拿干净。
+        """
+        task = self._refresh_task
+        if task is not None and not task.done():
+            task.cancel()
+
     def _credential_from_config(self) -> Optional[Credential]:
         c = self.config.credential
         if not c.sessdata or not c.bili_jct:

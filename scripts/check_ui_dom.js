@@ -546,11 +546,12 @@ print("seeded", db)
       if (m.method !== 'Fetch.requestPaused') return;
       if (!roomsStubOn) return;
       try {
-        if (!m.params.request.url.includes('/api/rooms')) {
-          await cdp.send('Fetch.continueRequest', { requestId: m.params.requestId });
-          return;
-        }
-        if (roomsStub === null) {
+        // 必须只匹配**列表**端点 `/api/rooms`。以前用 `includes('/api/rooms')`，
+        // 连 `/api/rooms/<id>/ranking` 这种也会被拦下来回成房间列表 ——
+        // 在列表页碰不到，一进详情页就会把整页的请求全部打坏。
+        let pathname = '';
+        try { pathname = new URL(m.params.request.url).pathname; } catch { /* 保持空 */ }
+        if (pathname !== '/api/rooms' || roomsStub === null) {
           await cdp.send('Fetch.continueRequest', { requestId: m.params.requestId });
           return;
         }
@@ -721,6 +722,46 @@ print("seeded", db)
     await login(cdp);
     await waitFor(cdp, `document.body.innerText.includes('#${ROOM}')`, 15000, '房间列表');
     await openRoom(cdp, ROOM);
+
+    // ── 「查不到直播间状态」的详情页红条 ────────────────────────────
+    // 后端算好了 `live_issue`（第 58 轮三态判定的配套字段），列表页靠
+    // `status_note` 提示，**详情页那段红条一条断言都没有覆盖**。
+    // 「后端算了前端不读」是这个项目踩过的坑（`status_note` 当初就是只在
+    // 卡片上渲染），所以这里必须真的让它在浏览器里出现一次。
+    roomsStub = buildRooms({
+      live_issue: { count: 7, age: 12 },
+      status_note: '运行中（查不到直播间状态）',
+    });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/rooms*' }] });
+    roomsStubOn = true;
+    let liveIssueShown = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('查不到直播间状态')
+            && t.includes('已经连续失败 7 次')
+            && t.includes('整场都不去连弹幕');
+      })()`, 30000, 'live_issue 详情红条');
+      liveIssueShown = true;
+    } catch { /* 下面记失败 */ }
+    check('查不到开播状态：详情页给出失败次数 + 「整场都不去连弹幕」的后果',
+      liveIssueShown);
+
+    // 放开拦截 → 真数据回来，红条必须自己消失（不能残留旧状态）。
+    // **必须先确认它真的出现过**：上一版这条写的是 `!includes(...)`，
+    // 把模板整段删掉它照样绿（红条从来没渲染 → 当然「不残留」）。
+    // 这就是「因为错误的原因通过」，所以把前置条件并进来。
+    roomsStub = null;
+    let liveIssueCleared = false;
+    try {
+      await waitFor(cdp, `!document.body.innerText.includes('整场都不去连弹幕')`,
+        30000, 'live_issue 自动消失');
+      liveIssueCleared = true;
+    } catch { /* 下面记失败 */ }
+    check('**先出现、再自己消失**（不残留旧状态）', liveIssueShown && liveIssueCleared,
+      `shown=${liveIssueShown} cleared=${liveIssueCleared}`);
+    roomsStubOn = false;
+    await cdp.send('Fetch.disable').catch(() => {});
 
     const SUBTABS = [
       { label: '送礼排行', expect: '上舰' },

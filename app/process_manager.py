@@ -221,8 +221,29 @@ def _write_bot_error_reason(data_dir: Path, reason: str) -> None:
         logger.debug("write bot_error reason failed: %s", exc)
 
 
+def _read_bot_error_reason(data_dir: Path) -> str:
+    """读出 `bot_error.json` 里的原因（**不删除**）。
+
+    和 server.py 的 `_take_bot_error()` 不同：那边是守护进程消费完就删，这里
+    读的同时还要把同一句话交给 `/api/rooms/{id}/start` 的响应，删了就没人能说了。
+    """
+    try:
+        path = data_dir / "bot_error.json"
+        if not path.exists():
+            return ""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("reason") or "")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("read bot_error reason failed: %s", exc)
+    return ""
+
+
 async def start_bot_in_process(room_id: str) -> bool:
-    """在当前进程内启动 Bot（asyncio Task），返回 True 表示已受理。
+    """在当前进程内启动 Bot（asyncio Task）。
+
+    返回 True = **验证过它真的活着**（`_START_VERIFY_SECONDS` 内没有退出），
+    不是「Task 建出来了」。以前返回的是后者，于是启动即崩也报「已启动」。
 
     注意：启动不再阻塞等待凭证校验 —— 登录失效时 Bot 会保持运行并写
     auth_status.json，由 WebUI 引导用户重新扫码，登录后自动恢复。
@@ -304,9 +325,56 @@ async def start_bot_in_process(room_id: str) -> bool:
             # 任务怎么结束的都要摘：崩溃重启一次就会再挂一组，
             # 不摘的话日志每行写两遍、三遍，用户会以为「机器人一直在崩」。
             drop_tracked(room_id)
+            # **凭证刷新循环也必须收掉**。它在 `prepare_credential()` 之后就起来了，
+            # 而 Bot 崩溃时走的是 `except Exception`（甚至什么都不走就结束了），
+            # 以前没人 cancel 它 → 每崩一次就多一个循环，各自每 5 分钟刷同一个
+            # B站 凭证。刷新是轮换语义，多个循环互相把对方的 cookie 作废 →
+            # 用户看到「刚才还好好的，现在又说登录失效」。
+            # 这里必须用同步版：finally 可能正在 CancelledError 展开中，await 会立刻再抛。
+            auth.cancel_refresh_now()
+
+    # 上一轮崩溃后 entry 还留在 `_inproc_bots` 里（`_supervised_run` 的 finally
+    # 只摘了日志 handler）。不先收掉它，下面覆盖式赋值就把它的 AuthManager 弄丢了 ——
+    # 连带那个还在跑的凭证刷新循环。实测连点三次「启动」能攒出 3 个。
+    stale = _inproc_bots.pop(room_id, None)
+    if stale is not None:
+        try:
+            await stale[1].stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("room %s 清理上一轮 auth 失败: %s", room_id, exc)
 
     task = asyncio.create_task(_supervised_run(), name=f"bot-{room_id}")
     _inproc_bots[room_id] = (holder, auth, task)
+
+    # 和子进程模式一样的「真的起来了」验证（`start_room` 里那个 `_START_VERIFY_SECONDS`）。
+    # `create_task` 成功 ≠ Bot 活着：`prepare_credential()` 抛异常、`LiveRobot.run()`
+    # 立刻崩，都会让 Task 在 100ms 内结束，而这里以前从此 return True →
+    # `/api/rooms/{id}/start` 返回 200 `{"ok": true, "status": "running"}`，
+    # 用户看到「已启动」，刷新一下是「已停止」，并且永远不知道原因。
+    # 冻结 exe 里 Bot 就是这个 Task，所以这条路上**没有任何**启动验证。
+    deadline = time.time() + _START_VERIFY_SECONDS
+    while time.time() < deadline:
+        if task.done():
+            break
+        await asyncio.sleep(0.1)
+
+    if task.done():
+        _inproc_bots.pop(room_id, None)
+        try:
+            await auth.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        reason = _read_bot_error_reason(Path(config.storage.sqlite_path).parent)
+        if not reason:
+            try:
+                exc = task.exception()
+            except Exception:  # noqa: BLE001
+                exc = None
+            reason = (f"{type(exc).__name__}: {exc}" if exc
+                      else "Bot 启动后立即退出（没有留下异常信息）")
+        logger.error("room %s 启动后立即退出：%s", room_id, reason)
+        return False
+
     logger.info("room %s in-process bot started", room_id)
     return True
 

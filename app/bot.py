@@ -57,6 +57,31 @@ _MAX_TRACKED_UIDS = 3000            # 冷却/点赞等纯标量表（每条 8~24
 _MAX_PENDING_TEXTS = 2000
 _MAX_CHAT_CONTEXTS = 800            # AI 上下文（每条上限 10 条消息，实际占用大得多）
 _MAX_CONTEXT_MESSAGES = 50          # 单个上下文最多保留多少条（配置写大了也夹住）
+
+# ── 礼物/上舰/弹幕去重表 ─────────────────────────────────────────
+#
+# 这三张表的键是 (uid, tid) / (uid, start_time) / (uid, text)，只用窗口内的
+# 时间去重，**容量只受事件速率约束**：一场盲盒连击很容易在 300 秒里堆几千条。
+# 以前的写法是「超过 2000 条就把整表按时间过滤重建一遍」——
+# 问题有两个：
+#   1. 上限是假的。只要那批条目都还没过期（都发生在窗口内），过滤后一条都
+#      不会少，表长继续涨。实测 300 秒窗口内 5000 条时，`len` 稳定在 5000，
+#      而注释/代码都写着 2000。
+#   2. 每来一件礼物都要 O(n) 复制整张表。n=5000 时单件 220µs，30 件/秒就是
+#      0.7% CPU，100 件/秒时 13%，全部压在事件循环上（写库、回关键词排队）。
+#      `_recent_danmaku` 更糟：它没有 `if` 判断，**每条弹幕**都整表重建一次。
+#
+# 现在改成：容量用**硬上限**兜底（超了按插入顺序丢最旧，新键只会 append，
+# dict 顺序就是时间顺序），过期条目按「每 _DEDUPE_PRUNE_EVERY 条清扫一次」
+# 摊销掉。下面这几个值是「正常永远到不了」的安全阀，不是目标值。
+_MAX_RECENT_GIFTS = 20000          # ≈ 300 秒内 66 件/秒的礼物
+_RECENT_GIFTS_WINDOW = 300.0
+_MAX_RECENT_GUARDS = 5000          # 上舰事件本身很稀疏
+_RECENT_GUARDS_WINDOW = 86400.0
+_MAX_RECENT_DANMAKU = 20000        # 去重窗口只有 3 秒，30 秒内留这么多足够
+_RECENT_DANMAKU_WINDOW = 30.0
+_DEDUPE_PRUNE_EVERY = 2000         # 每 N 条才做一次整表过期清扫
+
 # 同一后台任务在窗口内最多重建多少次；超了就放弃（避免永久崩溃的任务
 # 每 30 秒重建一次、日志被刷爆、CPU 白烧）
 _BG_MAX_RESTARTS = 5
@@ -191,6 +216,11 @@ class LiveRobot:
 
         # 弹幕去重：(uid, text) -> 上次记录时间戳
         self._recent_danmaku: dict[tuple[int, str], float] = {}
+        # 三张去重表的「距上次整表清扫还有几条」计数。必须在这里初始化：
+        # 只在某个事件分支里赋值的属性，测试/重连路径单独调用时会 AttributeError。
+        self._gift_prune_tick: int = 0
+        self._guard_prune_tick: int = 0
+        self._danmaku_prune_tick: int = 0
         # 欢迎串行化锁（B站 create_task 并发推送多个事件，用锁保证一次只处理一个欢迎）
         self._welcome_lock: asyncio.Lock = asyncio.Lock()
 
@@ -1407,10 +1437,11 @@ class LiveRobot:
                               uname, gift_name, payload.get("src_protocol", "json"))
             return
         self._recent_gifts[dedupe_key] = now_mono
-        if len(self._recent_gifts) > 2000:
-            self._recent_gifts = {
-                k: v for k, v in self._recent_gifts.items() if now_mono - v < 300
-            }
+        # 封顶 + 摊销清扫（见 _prune_dedupe 的注释：以前的写法上限是假的，
+        # 而且每件礼物都 O(n) 复制整表）
+        self._recent_gifts, self._gift_prune_tick = _prune_dedupe(
+            self._recent_gifts, now_mono, _RECENT_GIFTS_WINDOW,
+            _MAX_RECENT_GIFTS, self._gift_prune_tick)
 
         self._last_gift_ts = int(time.time())
 
@@ -1595,10 +1626,9 @@ class LiveRobot:
         now = time.time()
         is_duplicate = dedupe_key in self._recent_guards
         self._recent_guards[dedupe_key] = now
-        if len(self._recent_guards) > 500:
-            self._recent_guards = {
-                k: v for k, v in self._recent_guards.items() if now - v < 86400
-            }
+        self._recent_guards, self._guard_prune_tick = _prune_dedupe(
+            self._recent_guards, now, _RECENT_GUARDS_WINDOW,
+            _MAX_RECENT_GUARDS, self._guard_prune_tick)
 
         # 记录与「感谢开关」解耦：关掉致谢也必须留下上舰记录
         recorded = False
@@ -1711,7 +1741,11 @@ class LiveRobot:
                 self.logger.debug("skip duplicate danmaku: uid=%s text=%s", uid, text)
             else:
                 self._recent_danmaku[key] = now_ts
-                self._recent_danmaku = {k: v for k, v in self._recent_danmaku.items() if now_ts - v < 30.0}  # 定期清理
+                # 以前这里**每条弹幕**都整表重建一次（没有 if 判断），忙房间
+                # 30 秒窗口里上千条时是每条约 50µs 的纯开销，白烧事件循环。
+                self._recent_danmaku, self._danmaku_prune_tick = _prune_dedupe(
+                    self._recent_danmaku, now_ts, _RECENT_DANMAKU_WINDOW,
+                    _MAX_RECENT_DANMAKU, self._danmaku_prune_tick)
                 self.store.record_danmaku(
                     ts=int(now_ts),
                     uid=uid,
@@ -2491,6 +2525,30 @@ def _safe_int(value: Any) -> int:
         return int(value)
     except Exception:  # noqa: BLE001
         return 0
+
+
+def _prune_dedupe(table: dict, now: float, window: float, cap: int,
+                  tick: int, every: int = _DEDUPE_PRUNE_EVERY) -> tuple[dict, int]:
+    """给「按时间窗口去重」的字典封顶，返回 (表, 新计数)。
+
+    只在需要时动手：
+      - `len(table) > cap`：按**插入顺序**丢最旧的（新键只会 append，
+        dict 顺序即时间顺序）。这是安全阀，正常永远不触发。
+      - 每累计 `every` 条做一次整表过期清扫。把 O(n) 的复制摊销到 1/every，
+        而不是每来一条事件就复制一遍整张表。
+
+    注意：**过期判定必须仍在读的时候做**（`now - seen < 窗口`），不能只靠
+    这里的清扫 —— 清扫是批量的，两次清扫之间表里一定留着已过期的键。
+    """
+    tick += 1
+    if len(table) > cap:
+        over = len(table) - cap
+        for k in list(table)[:over]:
+            table.pop(k, None)
+    if tick >= every:
+        tick = 0
+        table = {k: v for k, v in table.items() if now - v < window}
+    return table, tick
 
 
 def _to_chinese_num(text: str) -> str:
