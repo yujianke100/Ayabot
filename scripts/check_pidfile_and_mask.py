@@ -246,6 +246,27 @@ def main() -> int:
     ok("导出里每个文本列都过 _csv_cell", exp.count("_csv_cell(") >= 3,
        exp.count("_csv_cell("))
 
+    # ── [6] 数值解析不许抛（JSON 里的 Infinity/NaN 是合法的）────────
+    print("[6] _safe_int 必须吃掉 OverflowError")
+    from app.web.server import _safe_int as srv_safe_int
+    from app.danmaku_xml import _safe_int as xml_safe_int
+    from app.bot import _safe_int as bot_safe_int
+
+    for name, fn, val in (
+        ("server", srv_safe_int, float("inf")),
+        ("server", srv_safe_int, float("-inf")),
+        ("server", srv_safe_int, float("nan")),
+        ("bot", bot_safe_int, float("inf")),
+        ("xml", xml_safe_int, "inf"),
+        ("xml", xml_safe_int, "1e400"),
+        ("xml", xml_safe_int, "-1e400"),
+    ):
+        try:
+            got = fn(val)
+            ok(f"{name}._safe_int({val!r}) 不抛且返回 int", isinstance(got, int), got)
+        except Exception as exc:  # noqa: BLE001
+            ok(f"{name}._safe_int({val!r}) 不抛且返回 int", False, exc)
+
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)}")

@@ -106,7 +106,11 @@ def main() -> int:
         return (r1, r2, r3, r4), (c1, c2, c3, c4), hb
 
     (r1, r2, r3, r4), (c1, c2, c3, c4), hb = asyncio.run(_drive())
-    ok("接口失败 -> 返回 False（不假装在播）", r1 is False and r2 is False, (r1, r2))
+    # **三态**：接口失败时返回 None（不知道），不是 False。
+    # 返回 False 会让 `_poll_once` 把正在收礼物的连接掐掉 —— 那是「直播开着但
+    # 机器人什么都不统计」最隐蔽的一条路径。
+    ok("接口失败 -> 返回 None（不知道，不能当成没开播）",
+       r1 is None and r2 is None, (r1, r2))
     ok("失败次数累加（1 -> 2）", (c1, c2) == (1, 2), (c1, c2))
     ok("查成功后计数清零", c3 == 0, c3)
     ok("查成功且没开播 -> False 但计数仍是 0（这是正常状态，不是故障）", r4 is False and c4 == 0,
@@ -129,6 +133,61 @@ def main() -> int:
     # 失败过一次之后 age >= 0，且能被 /api/rooms 读成 live_issue
     ok("失败过之后 age >= 0", int(hb.get("live_check_fail_age_seconds", -2)) >= 0,
        hb.get("live_check_fail_age_seconds"))
+
+    # ── [1c] 查不到状态时**绝不能掐断正在收数据的连接** ─────────
+    print("[1c] 开播状态未知时必须保持现状（三态的核心）")
+    calls: list[str] = []
+
+    async def _fake_start():
+        calls.append("start")
+
+    async def _fake_stop():
+        calls.append("stop")
+
+    async def _drive_poll():
+        b = LiveRobot(config=cfg, credential=None, auth=None)
+        b._start_danmaku = _fake_start   # type: ignore[assignment]
+        b._stop_danmaku = _fake_stop     # type: ignore[assignment]
+
+        # 场景 A：未知 + 已经连着 -> 不许断开
+        b.live_room = _Boom()
+        b._danmaku = object()            # 占位：表示「连接存在」
+        b._is_live = True
+        calls.clear()
+        await b._poll_once()
+        a_calls = list(calls)
+        a_live = b._is_live
+        a_ticks = b._live_unknown_ticks
+
+        # 场景 B：未知 + 没连接 -> 也不许去连（不知道该不该连）
+        b._danmaku = None
+        b._is_live = False
+        calls.clear()
+        await b._poll_once()
+        b_calls = list(calls)
+
+        # 场景 C：明确在播 -> 起连接
+        b.live_room = _Live()
+        calls.clear()
+        await b._poll_once()
+        c_calls = list(calls)
+
+        # 场景 D：明确没开播 + 已连接 -> 断开
+        b.live_room = _Offline()
+        b._danmaku = object()
+        calls.clear()
+        await b._poll_once()
+        d_calls = list(calls)
+        return (a_calls, a_live, a_ticks), b_calls, c_calls, d_calls
+
+    (a_calls, a_live, a_ticks), b_calls, c_calls, d_calls = asyncio.run(_drive_poll())
+    ok("未知 + 已连接 -> **不断开**（以前会 stop，把正常收礼物的连接掐掉）",
+       a_calls == [], a_calls)
+    ok("未知时不把 _is_live 改成 False（心跳别乱跳）", a_live is True, a_live)
+    ok("未知次数累计", a_ticks == 1, a_ticks)
+    ok("未知 + 未连接 -> 也不去连", b_calls == [], b_calls)
+    ok("明确在播 -> 起连接", c_calls == ["start"], c_calls)
+    ok("明确没开播 + 已连接 -> 断开", d_calls == ["stop"], d_calls)
 
     # ── [1b] live_status 三种值：轮播也要算「在播」 ────────────
     print("[1b] _extract_live_status：0 未开播 / 1 直播中 / 2 轮播")

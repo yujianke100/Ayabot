@@ -1082,9 +1082,17 @@ def _parse_date(d: str) -> tuple[int, int]:
 
 
 def _safe_int(val: Any) -> int:
+    """任意输入 → int，绝不抛。
+
+    必须捕 `Exception` 而不是 `(ValueError, TypeError)`：JSON 里合法存在
+    `Infinity` / `NaN`（`json.loads` 默认接受），`int(float('inf'))` 抛的是
+    **OverflowError** —— 它从窄 except 里漏出去，一路冒到 `_list_rooms_from_disk`
+    之类的循环里，让整个 `/api/rooms` 500（用户看到的是「后台打不开」）。
+    `app/bot.py` 的同名函数早就是 `except Exception`，两处口径要一致。
+    """
     try:
         return int(val)
-    except (ValueError, TypeError):
+    except Exception:  # noqa: BLE001
         return 0
 
 

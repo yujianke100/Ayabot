@@ -117,6 +117,10 @@ def _safe_int(val, default: int = 0) -> int:
         return int(float(str(val).strip()))
     except (TypeError, ValueError):
         return default
+    except OverflowError:
+        # `float("inf")` / `"1e400"` → OverflowError，窄 except 漏掉的话
+        # 一条畸形 XML 就能让整份导入崩掉（用户看到「解析失败」而不知道是哪条）
+        return default
 
 
 def _parse_iso_ts(text: str) -> int | None:

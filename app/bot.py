@@ -126,6 +126,12 @@ class LiveRobot:
         #: 假死检测就靠它：健康连接每 ~30s 必然刷新一次。
         self._last_event_ts: float = 0.0
         self._last_uid_warn_ts: float = 0.0
+        #: 连续多少次「查不到开播状态」。查不到时**保持当前连接**（三态判定），
+        #: 这个计数只是给日志/心跳用的。
+        self._live_unknown_ticks: int = 0
+        #: 轮询计数（每 10 次打一条「poll: live=...」）。在 `__init__` 里初始化，
+        #: 不要只在 `run()` 里赋 —— `_poll_once()` 被单独调用时 AttributeError。
+        self._poll_counter: int = 0
         self._is_live: bool = False
         # 礼物去重：(uid, tid/rnd) -> 最近时间戳（仅用于新协议灰度期防重复计账）
         self._recent_gifts: dict[tuple, float] = {}
@@ -241,16 +247,40 @@ class LiveRobot:
             await self.shutdown()
 
     async def _poll_once(self) -> None:
+        """轮询开播状态，并据此起停弹幕连接。
+
+        **三态，不是两态。** `_is_room_live()` 查失败时返回 None（不知道），
+        这时**保持现状**，既不断开也不重连。以前失败一律当「没开播」：
+        B站 接口 5xx / 风控 -352 / 本机 DNS 抖动的那几秒里，
+        `_stop_danmaku()` 会把**正在正常收礼物的连接**掐掉 ——
+        于是整段直播从那一刻起不再统计、关键词也不回，而日志里只有
+        一行 warning，界面上什么都看不出来（这是「开着机器人但什么都没记上」
+        最隐蔽的一条路径）。查不到就查不到，别替用户做决定。
+        """
         is_live = await self._is_room_live()
-        self._is_live = is_live
-        if is_live and self._danmaku is None:
-            await self._start_danmaku()
-        if (not is_live) and self._danmaku is not None:
-            await self._stop_danmaku()
+        if is_live is None:
+            # 查不到：保持现状。累计失败次数在 `_is_room_live()` 里记，心跳会带出去。
+            self._live_unknown_ticks += 1
+            if self._live_unknown_ticks in (1, 5, 20) or self._live_unknown_ticks % 100 == 0:
+                self.logger.warning(
+                    "开播状态未知（连续 %d 次查询失败），保持当前连接：danmaku=%s",
+                    self._live_unknown_ticks, self._danmaku is not None)
+        else:
+            if self._live_unknown_ticks:
+                self.logger.info(
+                    "开播状态恢复（之前连续 %d 次查询失败）", self._live_unknown_ticks)
+            self._live_unknown_ticks = 0
+            self._is_live = is_live
+            if is_live and self._danmaku is None:
+                await self._start_danmaku()
+            if (not is_live) and self._danmaku is not None:
+                await self._stop_danmaku()
 
         self._poll_counter = (self._poll_counter + 1) % 10
         if self._poll_counter == 0:
-            self.logger.info("poll: live=%s danmaku=%s", is_live, self._danmaku is not None)
+            self.logger.info("poll: live=%s unknown=%d danmaku=%s",
+                             getattr(self, "_is_live", None),
+                             self._live_unknown_ticks, self._danmaku is not None)
 
     # ── 心跳（WebUI/守护进程据此判断是否需要重启） ───────────
 
@@ -743,15 +773,14 @@ class LiveRobot:
         self._in_pk = False
         self.store.close()
 
-    async def _is_room_live(self) -> bool:
-        """查直播间是否在播。
+    async def _is_room_live(self) -> Optional[bool]:
+        """查直播间是否在播。**三态**：True 在播 / False 未开播 / None 查不到。
 
-        失败时**必须记一笔**。以前这里 `except: return False` —— 和「主播没开播」
-        完全无法区分：B站 接口 5xx / 风控 -352 / DNS 抖动时，机器人会认为自己
-        「不该连弹幕」，于是整场直播一个礼物都不统计、关键词一句都不回，
-        而日志里只有一行 warning，界面上什么都看不出来。
-        现在把失败次数和最后一次失败时刻写进心跳，WebUI 能明确说
-        「查不到直播间状态，可能因此没连上弹幕」。
+        「查不到」绝不能当成「没开播」。以前这里 `except: return False` ——
+        B站 接口 5xx / 风控 -352 / DNS 抖动时，机器人会认为自己「不该连弹幕」，
+        把正在正常收礼物的连接掐掉，整段直播从此不再统计、关键词也不回，
+        而日志里只有一行 warning。现在把失败次数和最后一次失败时刻写进心跳，
+        WebUI 能明确说「查不到直播间状态，可能因此没连上弹幕」。
         """
         try:
             info = await self.live_room.get_room_play_info()
@@ -762,7 +791,7 @@ class LiveRobot:
                 "poll room status failed (%s 次): %s",
                 self._live_check_fail_count, exc,
             )
-            return False
+            return None
 
         # 查成功了就把计数清掉；`_last_live_check_fail_ts` 保留，界面靠「多久之前失败过」
         # 判断现在还要不要提示。
