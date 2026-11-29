@@ -62,6 +62,19 @@ _DANMAKU_SILENCE_HINT = 180
 #: 60 秒没有任何更新基本就说明机器人不工作了（被系统挂起、内嵌 Task 死了、
 #: 或者 PID 文件指向了一个被复用的进程号）。
 _HEARTBEAT_STALE = 60
+#: 判断「这个事件名像不像礼物类」的关键词。必须和 `app/bot.py` 的
+#: `_GIFT_LIKE_HINTS` 一致 —— 机器人靠它发现「B站 推了我不认识的礼物事件」，
+#: 服务端靠它把那些事件从 `event_types` 里挑出来。两处不一致就会出现
+#: 「机器人说有未知礼物事件、界面说没有」。
+_GIFT_EVENT_HINTS = ("GIFT", "COMBO")
+
+
+def _looks_like_gift_event(name: str) -> bool:
+    """事件名像不像礼物类（大小写不敏感）。"""
+    up = str(name or "").upper()
+    return any(h in up for h in _GIFT_EVENT_HINTS)
+
+
 _HTTP_HOST = "0.0.0.0"
 _HTTP_PORT = int(os.environ.get("AYABOT_PORT", "19810"))
 _DB_PATH = "data/bot.db"
@@ -3579,7 +3592,11 @@ async def api_list_rooms(request: Request):
                 "no_uid": no_uid,
                 "no_uname": no_uname,
                 "dup": dup,
-                "unknown_events": [],
+                # 以前这里是硬编码的 `[]`：机器人明明在心跳里写了
+                # `unknown_gift_events`（「B站 推出了我不认识的礼物类事件」的直接证据），
+                # 只有「仅仅出现未知事件」这一条支路会透出它；一旦同时有解码失败
+                # 或缺 uid，列表就被清空 —— 而那正是最需要它的时刻。
+                "unknown_events": [str(x) for x in unknown_gift],
             }
         # 写统计失败（数据库被锁 / 磁盘满 / 目录只读）：礼物和上舰会**真的丢掉**，
         # 而心跳里一直有这个 `dropped_stats` 计数 —— 只是以前 WebUI 从来不读它。
@@ -3629,6 +3646,65 @@ async def api_list_rooms(request: Request):
         live_fail_count = int(hb.get("live_check_fail_count") or 0)
         if live_fail_count > 0 and 0 <= live_fail_age < 900:
             r["live_issue"] = {"count": live_fail_count, "age": live_fail_age}
+        # ── 事件诊断：回答「统计为什么是 0」而**什么都没丢**的那种情况 ──
+        #
+        # `gift_issue` 只在「收到了但丢了」时出现。但用户报的「所有统计都是 0」
+        # 最常见的是另一种：**一件礼物都没收到**（连接不通 / 根本不在播），
+        # 或者**收到了但我们不认识的事件名**（B站 改了协议），
+        # 这两种 `gift_seen` 都是 0 → `gift_issue` 永远不成立 → 界面一片正常。
+        #
+        # 机器人早就在心跳里写了三样东西，WebUI 一个都没读过：
+        #   `event_types`    —— 最近收到的事件类型 Top12 及次数
+        #   `last_gift_ts`   —— 最后一件礼物是什么时候
+        #   `last_danmaku_ts`—— 最后一条弹幕是什么时候
+        # 有了它们就能把「没收到」和「收到了但不是礼物」区分开：
+        #   event_types 有内容，但没有一个 SEND_GIFT* → 协议名变了（或者礼物走了新通道）
+        #   event_types 全空 + last_*_ts = -1       → 这个连接从来没收到过东西
+        gift_activity: dict[str, Any] = {}
+        et = hb.get("event_types")
+        if isinstance(et, dict):
+            cleaned = {}
+            for k, v in et.items():
+                try:
+                    cleaned[str(k)] = int(v)
+                except (TypeError, ValueError):
+                    continue
+            if cleaned:
+                gift_activity["event_types"] = cleaned
+        for src_key, out_key in (("last_gift_ts", "last_gift_age_seconds"),
+                                 ("last_danmaku_ts", "last_danmaku_age_seconds")):
+            try:
+                ts = int(hb.get(src_key) or 0)
+            except Exception:  # noqa: BLE001
+                # `int(float('inf'))` 抛 **OverflowError**，不在 (TypeError, ValueError)
+                # 里 —— 一条脏心跳就能让整个 `/api/rooms` 500（用户看到「后台打不开」）。
+                # 和第 58 轮 `_safe_int` 是同一类错误，这里别再犯。
+                ts = 0
+            # -1 = 从没收到过（和 no_uid_age_seconds 同一个口径）
+            gift_activity[out_key] = (now - ts) if ts > 0 else -1
+        # **必须无条件透出**：`verdict == "no_events"`（连事件都没收到）恰恰是
+        # 「礼物统计一直是 0」最常见的原因，而它前面那几个字段全是空值 ——
+        # 用「有内容才透出」当门禁，等于把最要紧的那种情况挡在门外。
+        if hb:
+            # 把「判断」放在后端而不是模板里：模板里的 `Object.assign` /
+            # 条件写错一次就是整块不渲染，而 python 侧可以直接被自检覆盖。
+            ets = gift_activity.get("event_types") or {}
+            gift_like = sorted(k for k in ets if _looks_like_gift_event(k))
+            gift_activity["gift_event_types"] = gift_like
+            gift_age = gift_activity["last_gift_age_seconds"]
+            danmaku_age = gift_activity["last_danmaku_age_seconds"]
+            if not ets and gift_age < 0 and danmaku_age < 0:
+                # 连心跳事件都没收到过：连接层面就没打通
+                gift_activity["verdict"] = "no_events"
+            elif ets and not gift_like and (gift_age < 0 or gift_age >= 600):
+                # 有事件在流（说明连接是通的），但一个礼物类事件都没见过
+                gift_activity["verdict"] = "no_gift_events"
+            elif gift_age >= 900:
+                # 收到过礼物，但已经 15 分钟没新的了（配合 live=True 才有意义）
+                gift_activity["verdict"] = "gift_stale"
+            else:
+                gift_activity["verdict"] = ""
+            r["gift_activity"] = gift_activity
         # 后台任务被自动重建过：说明有东西反复崩，「偶尔不说话/不回复」的来源。
         # **只在最近重建过时才报**：`bg_restarts` 是累计值，以前一直挂着黄条 ——
         # 「五天前崩过一次」和「现在每 30 秒崩一次」在界面上长得一模一样，
@@ -7287,6 +7363,48 @@ INDEX_HTML = r"""<!DOCTYPE html>
                 <span v-else>
                     请把这段提示和房间日志发给我，我按计数判断是哪一类丢了。
                 </span>
+            </div>
+        </div>
+
+        <!-- ── 「统计是 0，但什么都没丢」的诊断 ──────────────────────────
+             gift_issue 只在「收到了但丢了」时出现。用户报「所有统计都是 0」
+             最常见的其实是另一种：一件礼物都没收到，或者收到的事件名我们都不认识。
+             这两种 gift_seen 都是 0 → gift_issue 永远不成立 → 界面一片正常。
+             后端已经用 event_types / last_gift_ts 算出 verdict，这里只负责说人话。 -->
+        <div v-if="selectedRoom && selectedRoom.gift_activity && selectedRoom.gift_activity.verdict && !selectedRoom.gift_issue"
+             class="bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4 text-xs text-amber-900">
+            <div class="font-bold">🔍 统计可能一直是 0：{{ selectedRoom.gift_activity.verdict === 'no_events'
+                ? '这个连接还没收到过任何事件' : (selectedRoom.gift_activity.verdict === 'no_gift_events'
+                ? '收到了事件，但没有任何礼物类事件' : '已经很久没收到礼物了') }}</div>
+            <div class="mt-1" v-if="selectedRoom.gift_activity.verdict === 'no_events'">
+                连弹幕/心跳事件都没有 —— 说明<b>弹幕连接没打通</b>，
+                而不是「直播间里没人送礼物」。先看下面的「弹幕连接」和凭证状态。
+            </div>
+            <div class="mt-1" v-else-if="selectedRoom.gift_activity.verdict === 'no_gift_events'">
+                收到的事件里没有一种是我们认识的礼物事件 —— 这通常是
+                <b>B站 换了礼物事件名或字段</b>的直接证据。请把下面这行事件清单和房间日志发给作者。
+            </div>
+            <div class="mt-1" v-else>
+                最近一次收到礼物在 {{ selectedRoom.gift_activity.last_gift_age_seconds }} 秒前。
+                如果此时直播间确实有人在送礼，就是礼物事件没被识别。
+            </div>
+            <div class="mt-1 text-[11px] text-amber-800">
+                最近收到的事件类型：
+                <template v-if="selectedRoom.gift_activity.event_types">
+                    <span v-for="(n, k) in selectedRoom.gift_activity.event_types" :key="k"
+                          class="inline-block mr-2 whitespace-nowrap">
+                        <code class="bg-amber-100 px-1 rounded">{{ k }}</code> × {{ n }}
+                    </span>
+                </template>
+                <span v-else>（一个都没有）</span>
+            </div>
+            <div class="mt-1 text-[11px] text-amber-800">
+                最后一条弹幕：
+                <span v-if="selectedRoom.gift_activity.last_danmaku_age_seconds >= 0">
+                    {{ selectedRoom.gift_activity.last_danmaku_age_seconds }} 秒前
+                </span>
+                <span v-else>从未收到</span>
+                （这一行说明连接本身是活的还是死的）
             </div>
         </div>
 

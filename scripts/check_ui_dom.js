@@ -760,6 +760,85 @@ print("seeded", db)
     } catch { /* 下面记失败 */ }
     check('**先出现、再自己消失**（不残留旧状态）', liveIssueShown && liveIssueCleared,
       `shown=${liveIssueShown} cleared=${liveIssueCleared}`);
+
+    // ── 「统计是 0 但什么都没丢」的诊断面板 ─────────────────────────
+    // 这一段必须证明三件事，缺一条它就又会变成「python 侧全绿、页面上什么都没有」：
+    //   ① 事件清单真的渲染出来（含事件名和次数）
+    //   ② 三种 verdict 说的人话不一样（不能三种都显示同一句）
+    //   ③ verdict 空了以后面板自己消失
+    const gaStub = (over) => buildRooms({
+      gift_activity: {
+        event_types: { DANMU_MSG: 300, INTERACT_WORD_V2: 88 },
+        gift_event_types: [],
+        last_gift_age_seconds: -1,
+        last_danmaku_age_seconds: 20,
+        verdict: 'no_gift_events',
+        ...over,
+      },
+      gift_issue: null,
+      status_note: '运行中',
+    });
+    roomsStub = gaStub({});
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/rooms*' }] });
+    roomsStubOn = true;
+    let gaShown = false;
+    let gaDetail = '';
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('统计可能一直是 0')
+            && t.includes('收到了事件，但没有任何礼物类事件')
+            && t.includes('DANMU_MSG')
+            && t.includes('300')
+            && t.includes('20 秒前');
+      })()`, 30000, 'gift_activity 面板');
+      gaShown = true;
+    } catch {
+      gaDetail = String(await cdp.eval(
+        `document.body.innerText.slice(0, 400).replace(/\\n/g, '|')`)).slice(0, 200);
+    }
+    check('统计为空：详情页列出事件类型 + 次数 + 最后一条弹幕', gaShown, gaDetail);
+
+    // 三种 verdict 必须是三句不同的人话（复制粘贴写错就看不出来了）
+    roomsStub = gaStub({
+      verdict: 'no_events', event_types: {},
+      last_danmaku_age_seconds: -1, last_gift_age_seconds: -1,
+    });
+    let gaNoEvents = false;
+    try {
+      await waitFor(cdp, `document.body.innerText.includes('连弹幕/心跳事件都没有')`,
+        30000, 'no_events 文案');
+      gaNoEvents = true;
+    } catch { /* 记失败 */ }
+    check('no_events 说的是「连接没打通」而不是「没人送礼」', gaNoEvents);
+
+    roomsStub = gaStub({
+      verdict: 'gift_stale', event_types: { SEND_GIFT: 42 },
+      gift_event_types: ['SEND_GIFT'], last_gift_age_seconds: 3600,
+    });
+    let gaStale = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('最近一次收到礼物在 3600 秒前')
+            && !t.includes('连弹幕/心跳事件都没有');
+      })()`, 30000, 'gift_stale 文案');
+      gaStale = true;
+    } catch { /* 记失败 */ }
+    check('gift_stale 用「最后一件礼物在 N 秒前」而不是复用别人的文案', gaStale);
+
+    // verdict 为空 → 面板必须消失（不能挂着一个「统计可能是 0」）
+    roomsStub = gaStub({ verdict: '', last_gift_age_seconds: 30 });
+    let gaCleared = false;
+    try {
+      await waitFor(cdp, `!document.body.innerText.includes('统计可能一直是 0')`,
+        30000, 'gift_activity 消失');
+      gaCleared = true;
+    } catch { /* 记失败 */ }
+    check('**有礼物在记的时候这块自己消失**', gaShown && gaCleared,
+      `shown=${gaShown} cleared=${gaCleared}`);
+
+    roomsStub = null;
     roomsStubOn = false;
     await cdp.send('Fetch.disable').catch(() => {});
 
