@@ -3734,10 +3734,26 @@ async def api_list_rooms(request: Request):
         if (r.get("status") == "running" and hb_age is not None
                 and hb_age > _HEARTBEAT_STALE):
             r["stale_heartbeat"] = hb_age
+        # 心跳**自己写失败过**：这时候界面看到的所有心跳字段都是冻结的旧值，
+        # 用户会以为「机器人卡死了」，而真正原因是文件被占用（Windows 上
+        # WebUI 正在读 bot_status.json 时 `os.replace` 会失败）。
+        # 机器人在恢复写成功后才报得出来，所以这条只在「刚才失败过」时显示。
+        try:
+            hb_fail_streak = int(hb.get("heartbeat_write_fail_streak") or 0)
+        except Exception:  # noqa: BLE001
+            hb_fail_streak = 0
+        try:
+            hb_fail_age = int(hb.get("heartbeat_write_fail_age_seconds"))
+        except Exception:  # noqa: BLE001
+            hb_fail_age = -1
+        if hb_fail_streak > 0 and 0 <= hb_fail_age < 900:
+            r["heartbeat_write_issue"] = {"streak": hb_fail_streak, "age": hb_fail_age}
         if r.get("status") == "running" and r["auth_status"] == "needs_login":
             r["status_note"] = "运行中（等待重新登录）"
         elif r.get("status") == "running" and r.get("stale_heartbeat"):
             r["status_note"] = f"运行中但已 {r['stale_heartbeat']} 秒没有心跳（可能已经卡死）"
+        elif r.get("status") == "running" and r.get("heartbeat_write_issue"):
+            r["status_note"] = "运行中（心跳写入曾失败）"
         elif r.get("status") == "running" and r.get("live_issue"):
             r["status_note"] = "运行中（查不到直播间状态）"
         elif r.get("status") == "running" and r.get("conn_issue"):
@@ -7363,6 +7379,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
                 <span v-else>
                     请把这段提示和房间日志发给我，我按计数判断是哪一类丢了。
                 </span>
+            </div>
+        </div>
+
+        <!-- 心跳自己写失败过（界面看到的是冻结的旧值，用户会以为机器人卡死） -->
+        <div v-if="selectedRoom && selectedRoom.heartbeat_write_issue"
+             class="bg-amber-50 border border-amber-200 rounded-xl p-3 mb-4 text-xs text-amber-900">
+            <div class="font-bold">⚠️ 心跳写入曾经失败</div>
+            <div class="mt-1">
+                连续失败 <strong>{{ selectedRoom.heartbeat_write_issue.streak }}</strong> 次
+                <span v-if="selectedRoom.heartbeat_write_issue.age >= 0">
+                    ，最近一次在 {{ selectedRoom.heartbeat_write_issue.age }} 秒前
+                </span>。
+            </div>
+            <div class="mt-1">
+                心跳写不进时，上面这些状态数字都会<b>停在旧值</b>，看起来像机器人卡死了。
+                常见原因：WebUI 正在读同一个状态文件（Windows 的文件锁），
+                或者同一房间跑了不止一个机器人进程。
+                机器人已经自己退回「就地写」并会重试，通常几秒内恢复；
+                如果这时礼物/弹幕确实没反应，再点「重启」。
             </div>
         </div>
 

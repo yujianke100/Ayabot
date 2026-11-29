@@ -761,6 +761,33 @@ print("seeded", db)
     check('**先出现、再自己消失**（不残留旧状态）', liveIssueShown && liveIssueCleared,
       `shown=${liveIssueShown} cleared=${liveIssueCleared}`);
 
+    // 心跳写入失败：界面上的数字全是冻结的旧值，用户会以为机器人卡死。
+    roomsStub = buildRooms({
+      heartbeat_write_issue: { streak: 4, age: 25 },
+      status_note: '运行中（心跳写入曾失败）',
+    });
+    let hbWriteShown = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('心跳写入曾经失败')
+            && t.includes('连续失败')
+            && t.includes('停在旧值')
+            && t.includes('运行中（心跳写入曾失败）');
+      })()`, 30000, 'heartbeat_write_issue 红条');
+      hbWriteShown = true;
+    } catch { /* 记失败 */ }
+    check('心跳写入失败：说明「数字是冻结的、不是卡死」并给出原因', hbWriteShown);
+    roomsStub = null;
+    let hbWriteCleared = false;
+    try {
+      await waitFor(cdp, `!document.body.innerText.includes('心跳写入曾经失败')`,
+        30000, 'heartbeat_write_issue 消失');
+      hbWriteCleared = true;
+    } catch { /* 记失败 */ }
+    check('**这条也会自己消失**', hbWriteShown && hbWriteCleared,
+      `shown=${hbWriteShown} cleared=${hbWriteCleared}`);
+
     // ── 「统计是 0 但什么都没丢」的诊断面板 ─────────────────────────
     // 这一段必须证明三件事，缺一条它就又会变成「python 侧全绿、页面上什么都没有」：
     //   ① 事件清单真的渲染出来（含事件名和次数）

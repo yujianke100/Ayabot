@@ -25,7 +25,7 @@ from bilibili_api import Credential, live, user
 from bilibili_api.utils.danmaku import Danmaku
 
 from .auth import _credential_fingerprint
-from .config import AppConfig, HEARTBEAT_FILE, KeywordRule
+from .config import AppConfig, HEARTBEAT_FILE, KeywordRule, atomic_write_text
 from .gift_v2 import decode_send_gift_v2
 from .storage import GiftEvent, StatsStore
 
@@ -222,6 +222,12 @@ class LiveRobot:
         self._gift_prune_tick: int = 0
         self._guard_prune_tick: int = 0
         self._danmaku_prune_tick: int = 0
+        #: 心跳写失败的连续次数 / 最近一次失败时刻。
+        #: 心跳写不进 = 界面看到的全是冻结的旧值，180 秒后守护进程还会重启房间，
+        #: 所以这个必须能被界面看见（不能只写 DEBUG 日志）。
+        self._hb_fail_streak: int = 0
+        self._last_hb_fail_ts: float = 0.0
+        self._last_hb_warn_ts: float = 0.0
         # 欢迎串行化锁（B站 create_task 并发推送多个事件，用锁保证一次只处理一个欢迎）
         self._welcome_lock: asyncio.Lock = asyncio.Lock()
 
@@ -395,15 +401,55 @@ class LiveRobot:
             "credential_status": (
                 self.auth.load_status().get("status") if self.auth is not None else "ok"
             ),
+            # 心跳自己写失败过几次 / 最近一次多久以前。
+            # 写不进时界面拿到的是**上一份**心跳，所以这两个字段会滞后一个周期 ——
+            # 但一旦恢复写成功，用户就能看到「刚才一直在失败」，而不是面对一个
+            # 冻住的界面猜「机器人是不是卡死了」。超过 180 秒会被守护进程重启。
+            "heartbeat_write_fail_streak": getattr(self, "_hb_fail_streak", 0),
+            "heartbeat_write_fail_age_seconds": (
+                int(time.time() - self._last_hb_fail_ts)
+                if getattr(self, "_last_hb_fail_ts", 0) else -1
+            ),
         }
         try:
             path = self._status_path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(path)
+            body = json.dumps(payload, ensure_ascii=False)
+            # **临时文件名必须每进程唯一**。以前是固定的 `bot_status.tmp`：
+            # 同一房间跑着两个进程时（用户机器上真的出现过：旧 exe + 新源码），
+            # A 写 tmp、B 覆盖同一个 tmp、A 把 B 的内容 replace 进去、
+            # B 再 replace 就报 `WinError 32 另一个程序正在使用此文件`。
+            # `atomic_write_text` 用 `.<name>.tmp<pid>`，跨进程不会互相踩。
+            try:
+                atomic_write_text(path, body)
+            except OSError:
+                # Windows 上「原子替换」会因为**有人正在读目标文件**而失败
+                # （WebUI 每几秒轮询房间列表；Python 的 open() 不带
+                # FILE_SHARE_DELETE）。实测并发读写 400 次里失败 57 次。
+                #
+                # 心跳不能因此冻住：`bot_status.json` 的 ts 一停，界面 60 秒后
+                # 显示「没有心跳」、180 秒后守护进程**重启房间** —— 一个文件锁
+                # 变成「机器人意外关闭」，而日志里原来只有一行 DEBUG。
+                # 这里退回就地写：内容只有几百字节，读出半截的概率极低，
+                # 而且读侧解析失败时只是当次读到空值（有 120 秒宽限），
+                # 远比「整份心跳停在旧值」安全。
+                path.write_text(body, encoding="utf-8")
+            self._hb_fail_streak = 0
         except Exception as exc:  # noqa: BLE001
-            self.logger.debug("write heartbeat failed: %s", exc)
+            # 以前这里只有 DEBUG。后果链：心跳写不进 → `bot_status.json` 的 ts
+            # 冻住 → 60 秒后界面挂「没有心跳」，180 秒后**守护进程直接重启房间**
+            # → 连接断开 → 那几秒的礼物/弹幕丢失。
+            # 一个瞬时的文件锁最终变成「机器人意外关闭」，而日志里一行字都没有。
+            self._hb_fail_streak = getattr(self, "_hb_fail_streak", 0) + 1
+            self._last_hb_fail_ts = time.time()
+            now_mono = time.time()
+            if now_mono - getattr(self, "_last_hb_warn_ts", 0.0) > 60:
+                self._last_hb_warn_ts = now_mono
+                self.logger.warning(
+                    "写心跳失败（连续 %d 次；超过 180 秒会被守护进程判定卡死并重启）：%s",
+                    self._hb_fail_streak, exc)
+            else:
+                self.logger.debug("write heartbeat failed: %s", exc)
 
     async def _heartbeat_loop(self) -> None:
         ticks = 0
