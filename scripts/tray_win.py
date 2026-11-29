@@ -393,30 +393,57 @@ def _restart_webui(config_path: str | None = None) -> bool:
     return ok
 
 
+def _webui_needs_restart(*, thread_alive: bool, ever_started: bool,
+                         intentional_stop: bool, should_exit: bool) -> bool:
+    """看门狗判定：现在需不需要把 WebUI 再拉起来。
+
+    以前这里用的是 `server.started and not server.should_exit` 当「健康」判据 ——
+    那是**错的**，而且是致命的那种错：
+
+        `server.started` 在 startup 完成时被置 True，之后**永远不再变**；
+        `server.should_exit` 只有「有人主动请它退出」时才是 True。
+        uvicorn 线程里抛出任何异常（配置写坏、端口被占、依赖缺失、
+        某个 handler 在 startup 里炸了）都会让线程直接结束，而这两个字段
+        仍然是 `True / False` —— 于是看门狗每一轮都判「健康」，**永远不重启**。
+        用户看到的就是：托盘图标还在、菜单还能点，但所有房间机器人都没了。
+
+    现在以**线程是否还活着**为准。`should_exit` 只用来区分「我们自己请它停的」。
+    """
+    if intentional_stop:
+        return False
+    if not ever_started:
+        # 启动就没成功（端口被占用/配置读不出来）：main() 已经弹窗教用户处理了，
+        # 再自动重启只会「Started server process → exited: 1」无限刷日志。
+        return False
+    if thread_alive and not should_exit:
+        return False
+    return True
+
+
 def _webui_watchdog() -> None:
     """WebUI 线程意外死亡时自动重启（托盘还活着、后台已经没了的兜底）。
 
     和第 14 轮修「后台任务静默死亡」是同一类问题，只是这一层发生在托盘进程里：
     uvicorn 线程一旦退出，托盘图标还在、菜单还能点，但所有房间机器人都没了，
     用户看到的正是「机器人莫名其妙关了」。
+
+    **判据必须是线程存活**（`_webui_needs_restart` 里有详细说明）——
+    以前用 `server.started / should_exit` 两个字段，线程崩了它们仍然是
+    「已经启动过、没人请求退出」，于是看门狗一轮轮判定「健康」、永不重启。
     """
     restarts: list[float] = []
     gave_up = False
     while not _stop_event.is_set():
         time.sleep(20)
         try:
-            if getattr(_start_webui, "_intentional_stop", False):
-                continue
-            if not getattr(_start_webui, "_ever_started", False):
-                # 启动就没成功的（端口被占用 / 配置读不出来）：
-                # main() 已经弹窗告诉用户怎么处理了，这里再重启只会
-                # 「Started server process → uvicorn exited: 1」无限刷日志，
-                # 最后还多弹一个「已放弃自动重启」。等用户改好端口重启软件即可。
-                continue
+            thread = getattr(_start_webui, "_thread", None)
             server = getattr(_start_webui, "_server", None)
-            if server is None:
-                continue
-            if getattr(server, "started", False) and not server.should_exit:
+            if not _webui_needs_restart(
+                thread_alive=bool(thread is not None and thread.is_alive()),
+                ever_started=bool(getattr(_start_webui, "_ever_started", False)),
+                intentional_stop=bool(getattr(_start_webui, "_intentional_stop", False)),
+                should_exit=bool(getattr(server, "should_exit", False)),
+            ):
                 continue
             now = time.time()
             restarts = [x for x in restarts if now - x < 600]
@@ -437,8 +464,11 @@ def _webui_watchdog() -> None:
                 continue
             restarts.append(now)
             logger.warning(
-                "检测到 WebUI 已停止（started=%s），尝试第 %d 次自动重启",
-                getattr(server, "started", False), len(restarts),
+                "检测到 WebUI 已停止（线程存活=%s，started=%s，原因=%s），尝试第 %d 次自动重启",
+                bool(thread is not None and thread.is_alive()),
+                getattr(server, "started", False),
+                getattr(_start_webui, "_last_error", "") or "线程已退出",
+                len(restarts),
             )
             if not _restart_webui():
                 logger.error("自动重启失败：%s", getattr(_start_webui, "_last_error", ""))

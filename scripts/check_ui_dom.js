@@ -508,6 +508,108 @@ print("seeded", db)
     } catch { /* 记为失败 */ }
     check('**红条会自己消失**（轮询到新状态，不用 F5）', bannerCleared);
 
+    // ── [3.6] 四类「机器人还在跑但已经坏了」的现场提示 ──────────────
+    // 这四个字段（conn_issue / stale_heartbeat / stats_issue / bg_restarts）
+    // 从前端角度看是**纯渲染**：后端算好了，模板 key 写错一个字母页面就空白，
+    // 而 python 侧自检（check_conn_visibility）照样全绿。
+    //
+    // 这里用 CDP 拦截 `/api/rooms` 直接回一份构造好的 payload，而不是去伪造
+    // 进程状态。上一版写 `bot.pid` 指望 room_status() 说 running —— 实测
+    // 服务端会把它当「pid 已死」删掉（预览站是 uvicorn 单进程，pid 对不上），
+    // 于是整段断言变成「页面本来就不该显示」，因为错误的原因而通过。
+    console.log('[3.6] 心跳/连接/写库/后台任务 四类现场提示');
+    const roomsPayload = JSON.parse(await cdp.eval(
+      `(async () => JSON.stringify(await (await fetch('/api/rooms')).json()))()`));
+    const roomObj = (roomsPayload.rooms || []).find((x) => x.room_id === ROOM) || {};
+    const buildRooms = (over) => JSON.stringify({
+      rooms: [{ ...roomObj, status: 'running', auth_status: 'ok', recent_crash: false, ...over }],
+    });
+    const stubFour = buildRooms({
+      conn_issue: { kind: 'task_dead', silent: 5 },
+      stats_issue: { dropped: 3, age: 30 },
+      bg_restarts: 2,
+      status_note: '运行中（弹幕连接不正常）',
+    });
+    const stubStale = buildRooms({
+      stale_heartbeat: 130,
+      status_note: '运行中但已 130 秒没有心跳（可能已经卡死）',
+    });
+    let roomsStub = null;          // 当前要回哪一份（null = 不拦截）
+    let roomsStubOn = false;       // **必须有开关**
+    let roomsStubErr = '';
+    // 监听器注册之后就一直挂在 CDP 连接上，`Fetch.disable` 也不会摘掉它。
+    // 没有开关的话，后面 [6] 自己开 Fetch 拦别的请求时，这个回调会先
+    // `continueRequest` 掉同一个 requestId → 那边收到
+    // `Invalid state for continueInterceptedRequest`，整段静默跳过。
+    // （这个坑第 46 轮就记在 skill 里了，这次又踩了一遍。）
+    cdp.on(async (m) => {
+      if (m.method !== 'Fetch.requestPaused') return;
+      if (!roomsStubOn) return;
+      try {
+        if (!m.params.request.url.includes('/api/rooms')) {
+          await cdp.send('Fetch.continueRequest', { requestId: m.params.requestId });
+          return;
+        }
+        if (roomsStub === null) {
+          await cdp.send('Fetch.continueRequest', { requestId: m.params.requestId });
+          return;
+        }
+        await cdp.send('Fetch.fulfillRequest', {
+          requestId: m.params.requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+          body: Buffer.from(roomsStub).toString('base64'),
+        });
+      } catch (e) { roomsStubErr = String(e.message || e); }
+    });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/rooms*' }] });
+    roomsStubOn = true;
+    roomsStub = stubFour;
+    let fourShown = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('写进统计（写库失败）')
+            && t.includes('收弹幕的后台任务已经停了')
+            && t.includes('已被自动重建')
+            && t.includes('运行中（弹幕连接不正常）');
+      })()`, 30000, '四类现场提示');
+      fourShown = true;
+    } catch { /* 记为失败 */ }
+    check('写库失败 / 弹幕任务死 / 后台重建 / 状态副标题 四项都渲染',
+      fourShown, roomsStubErr.slice(0, 120));
+
+    // 心跳停了：status 仍说 running（按 pid 判断），但心跳 130 秒没更新。
+    // 这是用户最容易误解的状态 —— 页面绿点 + 实际什么都不做。
+    roomsStub = stubStale;
+    let staleShown = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return t.includes('秒没有写心跳了')
+            && t.includes('没有心跳（可能已经卡死）')
+            && t.includes('礼物不会统计、弹幕不会回复');
+      })()`, 30000, '心跳停摆提示');
+      staleShown = true;
+    } catch { /* 记为失败 */ }
+    check('心跳停摆：说出「礼物不会统计、弹幕不会回复」并给出重启建议', staleShown);
+
+    // 放开拦截 → 页面拿到真实 payload，提示必须自己消失（不残留旧状态）
+    roomsStub = null;
+    let clearedAgain = false;
+    try {
+      await waitFor(cdp, `(() => {
+        const t = document.body.innerText;
+        return !t.includes('秒没有写心跳了')
+            && !t.includes('收弹幕的后台任务已经停了')
+            && !t.includes('写进统计（写库失败）');
+      })()`, 30000, '现场提示自动消失');
+      clearedAgain = true;
+    } catch { /* 记为失败 */ }
+    check('**这些提示也会自己消失**（不残留旧状态）', clearedAgain);
+    roomsStubOn = false;
+    await cdp.send('Fetch.disable').catch(() => {});
+
     console.log('[4] 日志面板不许执行注入');
     await cdp.eval(CLICK_TEXT('日志'));
     await waitFor(cdp, `(() => {

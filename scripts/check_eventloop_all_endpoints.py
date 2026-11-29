@@ -71,6 +71,38 @@ def main() -> int:
                 path = dec.args[0].value if dec.args and isinstance(dec.args[0], ast.Constant) else "?"
                 endpoints.append((node.name, path, dec.func.attr.upper(), node))
 
+    # ── [0] 顶层不许有重复定义 ─────────────────────────────
+    # 后一个定义**静默覆盖**前一个，所以「重复」不会报错、不会变慢、
+    # 也不影响测试 —— 它就是一段彻底的死代码。真实来源：按 AST 切片恢复
+    # 一大段代码时把块贴了两遍（第 50 轮把外部 API 整段恢复时发生，
+    # `_verify_api_token` 被定义了两次，谁都没发现）。
+    # 只有枚举全部顶层定义才看得见，读代码是读不出来的。
+    print("[0] app/ 下每个模块的顶层定义唯一（复制粘贴事故审计）")
+    import collections
+    for rel in ("app/web/server.py", "app/bot.py", "app/storage.py", "app/auth.py",
+                "app/config.py", "app/process_manager.py", "app/danmaku_xml.py",
+                "app/llm_client.py", "app/gift_v2.py", "app/crashlog.py",
+                "app/tzutil.py", "app/logutil.py"):
+        f = ROOT / rel
+        if not f.exists():
+            continue
+        ftree = ast.parse(f.read_text(encoding="utf-8"))
+        names = collections.Counter(
+            n.name for n in ftree.body
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
+        dups = {k: v for k, v in names.items() if v > 1}
+        ok(f"{rel} 没有重复的顶层定义", not dups, dups or None)
+        # **类方法也要查**：`LiveRobot` 有几十个方法，里面重复一个同样会被
+        # 后一个静默覆盖（而且更难发现 —— 顶层 `def` 至少 grep 得到两处）。
+        # 上面的模块级扫描对 `_accounts_credential_path` 这种类内方法完全无效，
+        # 实测：追加一份同名方法进去，扫描仍然报 OK（这就是假通过）。
+        for cls in (n for n in ftree.body if isinstance(n, ast.ClassDef)):
+            mnames = collections.Counter(
+                m.name for m in cls.body
+                if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)))
+            mdups = {k: v for k, v in mnames.items() if v > 1}
+            ok(f"{rel}::{cls.name} 没有重复的方法", not mdups, mdups or None)
+
     print(f"[1] 枚举 {len(endpoints)} 个 async 端点，逐个检查同步 SQL/IO")
     bad = []
     for name, path, meth, node in endpoints:

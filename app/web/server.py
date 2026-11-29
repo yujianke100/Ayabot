@@ -5805,26 +5805,6 @@ def _verify_api_token(request: Request) -> bool:
     return False
 
 
-
-def _verify_api_token(request: Request) -> bool:
-    """验证外部 API Token（支持全局和按房间两种模式）。"""
-    token = request.query_params.get("token", "") or request.headers.get("Authorization", "").replace("Bearer ", "")
-
-    # 1. 先检查全局 token
-    if _API_TOKEN and token == _API_TOKEN:
-        return True
-
-    # 2. 如果传了 room_id，检查该房间的 token
-    room_id = request.query_params.get("room_id", "")
-    if room_id:
-        raw = _load_room_raw_config(room_id)
-        web_ui = _cfg_dict(raw.get("web_ui"))
-        if web_ui.get("api_enabled") and web_ui.get("api_token") == token:
-            return True
-
-    return False
-
-
 @app.get("/api/external/user_stats")
 async def api_external_user_stats(
     request: Request,
@@ -7099,7 +7079,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
                 </h2>
                 <div class="text-xs text-gray-500 mt-1 break-all">
                     主播 UID: {{ selectedRoom.anchor_uid }}
-                    | 状态: {{ selectedRoom.status === 'running' ? '🟢 运行中' : '⏹️ 已停止' }}
+                    | 状态:
+                    <!--
+                      **详情页是用户排查时唯一盯着的页面，而它一直只显示
+                      「🟢 运行中」** —— status_note（等待重新登录 / 心跳停了 /
+                      连接不正常 / 部分功能停摆）只在房间列表的卡片上渲染过。
+                      于是用户点进房间想看看为什么统计是 0，看到的是一个
+                      毫无问题的绿点。有 note 时用它取代那句笼统的「运行中」。
+                    -->
+                    <span v-if="selectedRoom.status === 'running' && selectedRoom.status_note"
+                          class="px-2 py-0.5 rounded bg-orange-100 text-orange-700">{{ selectedRoom.status_note }}</span>
+                    <span v-else>{{ selectedRoom.status === 'running' ? '🟢 运行中' : '⏹️ 已停止' }}</span>
                 </div>
             </div>
             <div class="flex items-center gap-2 flex-wrap shrink-0" v-show="userRole === 'admin'">
