@@ -285,21 +285,41 @@ def _load_tray_running_rooms() -> list[str]:
     return []
 
 
-def _save_desired_states(states: dict[str, bool]) -> None:
+def _save_desired_states(states: dict[str, bool]) -> bool:
+    """写「期望状态」。返回是否真的落盘。
+
+    **返回值必须往上传**：这个文件决定「下次启动要不要把机器人拉起来」。
+    写失败时以前只记一条 warning，接口照样回 `{"ok": true}` —— 用户点「启动」
+    看到机器人跑起来了，关掉软件再打开，房间却是停的（`desired` 里没有它，
+    `room_states.json` 也可能因为同一个原因写失败）→ 用户的原话就是
+    「机器人有时候会意外关闭，点一下重启又好了」。
+    """
     try:
         p = _desired_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         # 原子写：这个文件决定「重启后要不要把机器人拉起来」，
         # 截断成半截 JSON 会让所有房间的期望状态丢掉（用户看到「机器人没自动恢复」）。
         atomic_write_text(p, json.dumps(states, ensure_ascii=False))
+        return True
     except Exception as exc:
         logger.warning("save desired states failed: %s", exc)
+        return False
 
 
-def _mark_desired(room_id: str, running: bool) -> None:
+def _mark_desired(room_id: str, running: bool) -> bool:
+    """记下用户对某个房间的期望状态，返回是否成功落盘。"""
     states = _load_desired_states()
     states[str(room_id)] = bool(running)
-    _save_desired_states(states)
+    return _save_desired_states(states)
+
+
+def _persist_warning(room_id: str, ok: bool, what: str) -> str:
+    """期望状态没写进磁盘时给前端的提示（空串 = 一切正常）。"""
+    if ok:
+        return ""
+    return (f"机器人已{what}，但「下次启动自动恢复」的开关没能保存"
+            f"（{_desired_path()} 写入失败）。重启软件后这个房间可能不会自动运行，"
+            f"常见原因：磁盘已满 / 数据目录只读。")
 
 
 def _room_exists(room_id: str) -> bool:
@@ -3950,10 +3970,11 @@ async def api_start_room(room_id: str):
         detail = str(_read_room_json(room_id, "bot_error.json").get("reason") or "")
         msg = f"启动失败：{detail}" if detail else "启动失败，请查看该房间的日志"
         return JSONResponse({"error": msg[:400]}, status_code=500)
-    _mark_desired(room_id, True)
+    _mark_ok = _mark_desired(room_id, True)
     _save_room_states()
     _clear_crash_state(room_id)
-    return {"ok": True, "status": "running"}
+    return {"ok": True, "status": "running",
+            "persist_warning": _persist_warning(room_id, _mark_ok, "启动")}
 
 
 @app.post("/api/rooms/{room_id}/stop")
@@ -3977,13 +3998,14 @@ async def api_restart_room(room_id: str):
         detail = str(_read_room_json(room_id, "bot_error.json").get("reason") or "")
         msg = f"重启失败：{detail}" if detail else "重启失败，请查看该房间的日志"
         return JSONResponse({"error": msg[:400]}, status_code=500)
-    _mark_desired(room_id, True)
+    _mark_ok = _mark_desired(room_id, True)
     # 手动重启等于用户明确要求「重新来一次」：清掉崩溃记录和限流计数，
     # 否则「连续 5 次崩溃」的计数留着，下一次崩溃会立刻又被暂停自动重启，
     # 用户会觉得「点了重启也没用」。
     _clear_crash_state(room_id)
     _save_room_states()
-    return {"ok": True, "status": "running"}
+    return {"ok": True, "status": "running",
+            "persist_warning": _persist_warning(room_id, _mark_ok, "重启")}
 
 
 _DELETED_ROOMS_DIR = "data/deleted_rooms"
@@ -11910,7 +11932,12 @@ createApp({
                     try { msg = JSON.parse(txt).error || txt; } catch (_) {}
                     throw new Error(msg);
                 }
+                let warn = '';
+                try { warn = (await res.json()).persist_warning || ''; } catch (_) {}
                 await loadRooms();
+                // 「下次启动自动恢复」没记住时必须说出来：否则用户下次打开软件
+                // 看到房间是停的，会当成「机器人意外关闭」。
+                if (warn) alert(warn);
             } catch(e) { alert('启动失败: ' + e.message); }
             finally {
                 const s = new Set(startingRooms.value);
@@ -12794,15 +12821,19 @@ createApp({
                     {method: 'POST', credentials: 'include'});
                 if (res.status === 401) { loggedIn.value = false; return; }
                 let detail = '';
+                let warn = '';
                 try {
                     const body = await res.json();
                     if (body && body.error) detail = body.error;
+                    if (body && body.persist_warning) warn = body.persist_warning;
                 } catch (e) { /* 非 JSON 响应 */ }
                 if (!res.ok) throw new Error(detail || `HTTP ${res.status}`);
                 roomSaveMsg.value = '✅ 已触发重启';
                 roomSaveOk.value = true;
                 await loadRooms();
                 setTimeout(() => { roomSaveMsg.value = ''; }, 3000);
+                // 「下次启动自动恢复」没记住：说清楚，否则下次打开软件房间是停的
+                if (warn) alert(warn);
             } catch(e) {
                 roomSaveMsg.value = '❌ 重启失败：' + (e.message || e);
                 roomSaveOk.value = false;
