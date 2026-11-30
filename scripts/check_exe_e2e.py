@@ -207,6 +207,60 @@ def main() -> int:
         ok("房间列表包含新房", code == 200 and room in body.decode("utf-8", "replace"),
            f"{code}")
 
+        # ── 4b. 登录凭证失效时，/api/rooms 要给前端「引导重新登录」的信号 ──
+        # 用户原话：「打开的时候如果遇到登录凭证失效，会有报错，而不是引导用户
+        # 重新登录恢复凭证」。前端就是靠下面这几个字段决定显示红条还是「这个房间
+        # 还没关联 B站 账号」。打包后的 exe 里这条链路必须成立。
+        print("[4b] 凭证失效的信号（前端据此引导扫码，而不是报错）")
+        rooms_resp = json.loads(body) if code == 200 else {}
+        mine = [r for r in (rooms_resp.get("rooms") or [])
+                if str(r.get("room_id")) == room]
+        ok("房间在列表里", bool(mine), len(rooms_resp.get("rooms") or []))
+        if mine:
+            r0 = mine[0]
+            ok("新房还没有 account_uid（前端会提示「未关联账号」）",
+               not r0.get("account_uid"), r0.get("account_uid"))
+            ok("默认 auth_status 是 ok（不该无端报警）",
+               r0.get("auth_status") == "ok", r0.get("auth_status"))
+
+        # 把 auth_status.json 写成「凭证失效」，模拟真实的过期/被踢
+        room_data = data_dir / "rooms" / room / "data"
+        room_data.mkdir(parents=True, exist_ok=True)
+        (room_data / "auth_status.json").write_text(
+            json.dumps({"status": "needs_login",
+                        "reason": "B站登录凭证已失效（Cookie 过期或被踢下线）",
+                        "account_uid": "", "room_id": room,
+                        "ts": int(time.time())}, ensure_ascii=False),
+            encoding="utf-8")
+        code, body, _ = http(port, "GET", "/api/rooms", cookie=cookie)
+        rooms_resp = json.loads(body) if code == 200 else {}
+        mine = [r for r in (rooms_resp.get("rooms") or [])
+                if str(r.get("room_id")) == room]
+        ok("房间仍然在列表里（凭证失效不能让房间消失）", bool(mine))
+        if mine:
+            r0 = mine[0]
+            ok("auth_status = needs_login", r0.get("auth_status") == "needs_login",
+               r0.get("auth_status"))
+            ok("auth_reason 透传给前端（用户能看到为什么）",
+               "凭证已失效" in str(r0.get("auth_reason") or ""),
+               str(r0.get("auth_reason"))[:40])
+            ok("account_uid 仍为空 → 前端显示「未关联账号」那条",
+               not r0.get("account_uid"))
+        # 再模拟「已关联账号」的房间，前端应改显示「凭证已失效，去扫码」
+        code, body, _ = http(port, "POST", f"/api/rooms/{room}/config",
+                             {"account_uid": "3706957229722452"}, cookie=cookie)
+        ok("写入 account_uid 200", code == 200, f"{code} {body[:60]}")
+        code, body, _ = http(port, "GET", "/api/rooms", cookie=cookie)
+        rooms_resp = json.loads(body) if code == 200 else {}
+        mine = [r for r in (rooms_resp.get("rooms") or [])
+                if str(r.get("room_id")) == room]
+        if mine:
+            ok("已关联账号时 account_uid 非空（前端改显示「去扫码登录」）",
+               bool(mine[0].get("account_uid")), mine[0].get("account_uid"))
+        # 清掉这一行的凭据状态，别把后面「日志无 Traceback」的断言带脏
+        (room_data / "auth_status.json").unlink(missing_ok=True)
+
+
         # ── 5. 越权与鉴权仍然生效（打包后也要成立）──
         print("[5] 打包后的鉴权")
         code, body, _ = http(port, "GET", "/api/rooms")

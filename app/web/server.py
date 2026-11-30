@@ -1809,6 +1809,12 @@ def _api_ranking_blocking(start: str, end: str, gift_type: str = "all"):
     """
     gift_type: all / gift / blindbox
     """
+    # **连接必须显式 close**：Windows 上一个没关的 sqlite 连接会让库文件
+    # 在**循环 GC 之前**一直不可删除/替换（实测最小复现：函数内 connect 不 close，
+    # 返回后 os.replace 立刻 WinError 32；gc.collect() 之后才恢复）。
+    # 而 `_get_db()` 在多房间部署（根库不存在）时会退回到**第一个房间**的 bot.db
+    # —— 也就是点一下这几个遗留接口，那个房间就删不掉了。
+    conn: Optional[sqlite3.Connection] = None
     try:
         s_start, _ = _parse_date(start)
         _, e_end = _parse_date(end)
@@ -1859,6 +1865,12 @@ def _api_ranking_blocking(start: str, end: str, gift_type: str = "all"):
     except Exception as exc:
         logger.exception("ranking api failed")
         return JSONResponse({"error": str(exc)}, status_code=500)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 @app.get("/api/user_gifts")
 async def api_user_gifts(uid: int, date: str, gift_type: str = "all"):
@@ -1868,6 +1880,8 @@ async def api_user_gifts(uid: int, date: str, gift_type: str = "all"):
 
 
 def _api_user_gifts_blocking(uid: int, date: str, gift_type: str = "all"):
+    # 连接必须显式 close（见 `_api_ranking_blocking` 里的说明）
+    conn: Optional[sqlite3.Connection] = None
     try:
         # `_ensure_gift_cache()` 已经在包装层 await 过了：这里是**同步**函数，
         # 里面不能有 await（否则就是一个 `def` 里写 await 的语法错误，
@@ -1950,6 +1964,12 @@ def _api_user_gifts_blocking(uid: int, date: str, gift_type: str = "all"):
     except Exception as exc:
         logger.exception("user_gifts api failed")
         return JSONResponse({"error": str(exc)}, status_code=500)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @app.get("/api/user_dates")
@@ -1963,6 +1983,8 @@ async def api_user_dates(uid: int):
 
 def _api_user_dates_blocking(uid: int):
     """获取某用户有送礼记录的所有日期（去重后的 YYYY-MM-DD 列表）."""
+    # 连接必须显式 close（见 `_api_ranking_blocking` 里的说明）
+    conn: Optional[sqlite3.Connection] = None
     try:
         conn = _get_db()
         rows = conn.execute(
@@ -1984,6 +2006,13 @@ def _api_user_dates_blocking(uid: int):
     except Exception as exc:
         logger.exception("user_dates api failed")
         return JSONResponse({"error": str(exc)}, status_code=500)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
 
 @app.get("/api/time")
 async def api_time():
