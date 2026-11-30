@@ -81,6 +81,53 @@ def _rooms_dir_path() -> Path:
 _PIDFILE_HB_FRESH = 90.0
 
 
+def _heartbeat_candidates(room_dir: Path) -> list[Path]:
+    """心跳文件可能出现的位置（**按优先级**）。
+
+    心跳由 `LiveRobot._status_path()` / `AuthManager._write_waiting_heartbeat()`
+    写在 `Path(storage.sqlite_path).parent`，标准部署下就是
+    `rooms/<id>/data/bot_status.json`。而 WebUI 侧（`_room_data_file`）也只在
+    `data/` 下找。
+
+    这里以前**只找 `rooms/<id>/bot_status.json`（房间根目录）** —— 那个路径在
+    任何部署形状下都不存在，于是 `_pidfile_owner_is_live()` 永远返回
+    「没有心跳文件」→ 每次 WebUI 启动都把它当成残留 pidfile 删掉 →
+    `_is_running()` 变 False → 界面显示「已停止」（而 Bot 正在收礼物）→
+    自动恢复/用户点启动再起一个 → **同一个直播间两个 Bot**，
+    而且旧那个的 pidfile 已经没了，「停止」永远停不掉它。
+    实测在真实机器上攒出过 31 对孤儿进程。
+
+    房间根目录那个位置一起保留：老数据/手工搬动过的部署里可能真有。
+    """
+    hb = "bot_status.json"
+    try:
+        from .config import HEARTBEAT_FILE as hb  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        pass
+    return [room_dir / "data" / hb, room_dir / hb]
+
+
+def _read_heartbeat(room_dir: Path) -> Optional[dict]:
+    for path in _heartbeat_candidates(room_dir):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(data, dict):
+            return data
+    return None
+
+
+def _heartbeat_pid(room_dir: Path) -> int:
+    hb = _read_heartbeat(room_dir)
+    if not hb:
+        return 0
+    try:
+        return int(hb.get("pid") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _pidfile_owner_is_live(d: Path, pid: Optional[int]) -> tuple[bool, str]:
     """pidfile 指向的 Bot 现在**还活着吗**。返回 (是否活着, 原因)。
 
@@ -89,33 +136,48 @@ def _pidfile_owner_is_live(d: Path, pid: Optional[int]) -> tuple[bool, str]:
     `os.kill(pid, 0)` 依然不抛异常。于是「Bot 崩了」会被判成「活着」，
     房间永远显示运行中、自动启动永远跳过它 —— 换成了一个更糟的死锁。
 
-    所以用两个**互相独立**的信号：
-      - 心跳 `bot_status.json` 里的 `pid` 必须和 pidfile 里的一致（防 PID 复用）；
-      - 心跳 `ts` 必须在 `_PIDFILE_HB_FRESH` 秒内（防「刚崩」的假阳性）。
-    两个都满足才认为活着。剩下的唯一漏洞是「Bot 活着但连续 90 秒没写心跳」，
-    那种情况本来就该重启，而守护进程也会在 180 秒无心跳时接管。
+    所以主判据是**心跳新鲜度**：Bot 每 15 秒写一次，90 秒没更新基本就死了。
+
+    `hb_pid` 与 pidfile 的 pid **允许不同**：
+      - uv 建的 venv 里 `.venv/Scripts/python.exe` 是个 trampoline，
+        它再拉起真正的解释器 —— `Popen.pid` 记的是 trampoline，
+        `os.getpid()`（心跳里）记的是真正在跑的进程，两者**永远不同**。
+      - 以前这里把「不一致」当成「PID 复用或残留」直接判死，于是每次
+        WebUI 启动都把活着的 Bot 判成死的（见 `_heartbeat_candidates` 的注释）。
+      - 防 PID 复用不需要这个比较：心跳文件是**每个房间一个**，
+        只有这个房间的 Bot 会写它，`ts` 新鲜就等于「有 Bot 正在为这个房间干活」。
+
+    判据表：
+      - 有心跳且 `ts` 新鲜 → 只要 pidfile 的 pid 或心跳的 pid 有一个活着就算活着
+      - 有心跳但 `ts` 过期 → 死了（崩溃留下的残留）
+      - 没有心跳文件 → 只按 pidfile 的 pid 判断（老版本/刚启动还没写心跳）
     """
     if not pid:
         return False, "pidfile 内容不可解析"
-    try:
-        hb = json.loads((d / "bot_status.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
-        hb = None
+    hb = _read_heartbeat(d)
     if not isinstance(hb, dict):
-        return False, "没有心跳文件"
+        # 没有心跳：老版本、或者进程在写第一份心跳之前就死了。
+        # 这里只能用 pid 判断 —— 宁可多留一个 pidfile（后果是界面显示运行中、
+        # 180 秒无心跳后由守护进程接管），也不能误删活 Bot 的 pidfile
+        # （后果是同一个直播间两个 Bot、统计翻倍、旧 Bot 停不掉）。
+        if _pid_alive(pid):
+            return True, f"没有心跳文件，但 pid={pid} 存活"
+        return False, "没有心跳文件且进程已退出"
     try:
         hb_pid = int(hb.get("pid") or 0)
         hb_ts = float(hb.get("ts") or 0)
     except (TypeError, ValueError):
         return False, "心跳字段不可解析"
-    if hb_pid != pid:
-        return False, f"心跳 pid={hb_pid} 与 pidfile={pid} 不一致（PID 复用或残留）"
     age = time.time() - hb_ts
     if hb_ts <= 0 or age > _PIDFILE_HB_FRESH:
         return False, f"心跳已 {int(age)}s 未更新"
-    if not _pid_alive(pid):
-        return False, "进程已退出"
-    return True, f"pid={pid} 心跳 {int(age)}s 前"
+    if hb_pid and hb_pid != pid and _pid_alive(hb_pid):
+        return True, f"心跳 pid={hb_pid}（与 pidfile={pid} 不同，启动器/解释器分离）心跳 {int(age)}s 前"
+    if _pid_alive(pid):
+        return True, f"pid={pid} 心跳 {int(age)}s 前"
+    if hb_pid and _pid_alive(hb_pid):
+        return True, f"心跳 pid={hb_pid} 心跳 {int(age)}s 前"
+    return False, f"心跳 {int(age)}s 前，但进程都已退出（pid={pid} hb={hb_pid}）"
 
 
 def cleanup_all_stale_pidfiles() -> int:
@@ -556,6 +618,11 @@ def stop_room(room_id: str) -> bool:
     proc = _procs.pop(room_id, None)
     pid = _read_pid(room_id)
 
+    # 先记下「心跳里的 pid」：trampoline 型解释器（uv venv）下它和 pidfile 的
+    # pid 不同，只杀 pidfile 那个会留下真正的 Bot 继续收礼物 / 写 bot.db。
+    room_dir = _rooms_dir_path() / room_id
+    hb_pid = _heartbeat_pid(room_dir)
+
     # 尝试从进程对象终止
     if proc is not None and proc.poll() is None:
         _terminate_proc(proc, room_id, pid or proc.pid)
@@ -563,6 +630,15 @@ def stop_room(room_id: str) -> bool:
     # 如果进程对象不存在但 PID 文件还在，尝试查杀
     if pid:
         _kill_by_pid(pid, room_id)
+
+    # 心跳里那个进程才是真正在跑的（可能 != pidfile 的 pid），也要杀掉
+    if hb_pid and hb_pid != pid and hb_pid != os.getpid():
+        alive, why = _pidfile_owner_is_live(room_dir, pid or hb_pid)
+        if alive and _pid_alive(hb_pid):
+            logger.warning(
+                "room %s 心跳进程 pid=%d 与 pidfile pid=%s 不同（%s），一并停止",
+                room_id, hb_pid, pid, why)
+            _kill_by_pid(hb_pid, room_id)
 
     # 清理残留文件
     _pidfile(room_id).unlink(missing_ok=True)
@@ -740,15 +816,23 @@ def _terminate_proc(proc: subprocess.Popen, room_id: str, pid: int) -> None:
 
 
 def _kill_by_pid(pid: int, room_id: str) -> None:
-    """仅通过 PID 号杀进程（进程对象不可用时）。"""
+    """仅通过 PID 号杀进程（进程对象不可用时）。
+
+    Windows 上用 `taskkill /T`（**连子进程一起杀**）：uv 建的 venv 里
+    `.venv/Scripts/python.exe` 是个 trampoline，真正跑 Bot 的是它的子进程。
+    只杀 trampoline 的话，「停止」只剩一句日志。
+    """
     if not _pid_alive(pid):
         return
     try:
         if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/PID", str(pid)],
-                capture_output=True, timeout=5,
+            out = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True, timeout=10,
             )
+            if out.returncode != 0:
+                msg = (out.stderr or out.stdout or b"").decode("gbk", "replace").strip()
+                logger.warning("room %s taskkill pid=%d 失败：%s", room_id, pid, msg[:120])
         else:
             os.kill(pid, signal.SIGTERM)
             # 等 3 秒，不行就 SIGKILL

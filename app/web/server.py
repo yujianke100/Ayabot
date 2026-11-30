@@ -4222,23 +4222,53 @@ def _ensure_web_ui(raw: dict) -> dict:
     return web_ui
 
 
-def _load_room_raw_config(room_id: str) -> dict:
-    """加载房间的原始 config.yaml 内容（形状不合法时给空 dict，绝不返回非 dict）。"""
+def _load_room_raw_config_state(room_id: str) -> tuple[Path, dict | None, str]:
+    """读取房间 config.yaml，并把「读不出来」和「房间不存在」区分开。
+
+    返回 `(路径, raw, 错误说明)`：
+
+      - 文件不存在        → `(path, None, "")`            → 调用方回 404
+      - 文件在但解析失败  → `(path, None, "YAML 错误…")`   → 调用方回 422
+      - 解析成功          → `(path, raw, "")`（raw 可能是空 dict）
+
+    为什么不能像以前那样 `except: return {}`：`_save_room_raw_config` 的调用方
+    用 `if not raw: 404 room not found` 判断，于是**配置文件写坏**（缩进掉了、
+    记事本存成 GBK）的用户点「开启 API」会被告知「房间不存在」——
+    他多半会去重建一个房间，而真正要改的是那个文件。
+    """
     from app.config import get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
-        return {}
+        return cfg_path, None, ""
     try:
-        return _cfg_dict(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
-    except Exception:
-        return {}
+        raw = _cfg_dict(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
+    except Exception as exc:  # noqa: BLE001
+        return cfg_path, None, f"{cfg_path} 读取失败：{exc}"
+    return cfg_path, raw, ""
+
+
+def _load_room_raw_config(room_id: str) -> dict:
+    """加载房间的原始 config.yaml 内容（形状不合法时给空 dict，绝不返回非 dict）。
+
+    需要区分「文件不存在」和「文件坏了」时用 `_load_room_raw_config_state`。
+    """
+    _path, raw, _err = _load_room_raw_config_state(room_id)
+    return raw or {}
 
 
 def _save_room_raw_config(room_id: str, raw: dict) -> bool:
-    """保存 dict 到房间的 config.yaml（原子写，避免半截文件把房间写坏）。"""
+    """保存 dict 到房间的 config.yaml（原子写，避免半截文件把房间写坏）。
+
+    **失败必须留下痕迹并让调用方知道**：以前这里是裸的 `except: return False`，
+    连一行日志都没有，而唯一两个调用方（API 开关 / 重新生成密钥）都把返回值
+    丢了 —— 实测写入失败时接口照样回 `200 {"ok": true}`，用户复制走的新密钥
+    从来没落盘，外部查询全部 401；「关闭 API」也照样写着「API 已关闭」，
+    而磁盘上仍是 `api_enabled: true`，外部接口继续能被查。
+    """
     from app.config import atomic_write_text, get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
+        logger.warning("房间 %s 的配置文件不存在，无法保存：%s", room_id, cfg_path)
         return False
     try:
         atomic_write_text(
@@ -4248,14 +4278,43 @@ def _save_room_raw_config(room_id: str, raw: dict) -> bool:
         )
         # config.yaml 变了，_room_db_path 的缓存键依赖它的 mtime/size，不用手动清
         return True
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        # WARNING 而不是 DEBUG：这条对应的用户可见后果是「密钥/开关没生效」，
+        # 而且提示语里写的是「详见服务端日志」—— 日志里必须真的有这一行。
+        logger.warning(
+            "房间 %s 的配置文件保存失败（%s）：%s: %s",
+            room_id, cfg_path, type(exc).__name__, exc,
+        )
         return False
+
+
+def _raw_config_guard(room_id: str) -> tuple[dict, Path, JSONResponse | None]:
+    """三个「改 config.yaml」的接口共用：读配置 + 给出合适的错误响应。"""
+    cfg_path, raw, err = _load_room_raw_config_state(room_id)
+    if raw is None and not err:
+        return {}, cfg_path, JSONResponse({"error": "room not found"}, status_code=404)
+    if raw is None:
+        return {}, cfg_path, JSONResponse(
+            {"ok": False, "error": err, "config_error": True}, status_code=422)
+    # 空 / 缺必填项：往里写 web_ui 会产出一份启动不起来的配置
+    if not raw or "room_display_id" not in raw:
+        return raw, cfg_path, JSONResponse(
+            {"ok": False, "config_error": True,
+             "error": f"{cfg_path} 里没有 room_display_id（文件是空的或只写了一半），"
+                      f"先把这个房间的配置修好再改 API 设置"},
+            status_code=422)
+    return raw, cfg_path, None
+
 
 
 @app.get("/api/rooms/{room_id}/api_config")
 async def api_room_api_config(room_id: str, request: Request):
     """获取房间的 API 外部接口配置。"""
-    raw = _load_room_raw_config(room_id)
+    raw, _cfg_path, err = _raw_config_guard(room_id)
+    if err is not None:
+        # 配置文件坏了时以前返回「未开启 / 没有密钥」—— 用户看到的是
+        # 「我的 API 设置怎么没了」，而真正的问题是文件本身读不出来。
+        return err
     web_ui = _cfg_dict(raw.get("web_ui"))
     api_enabled = bool(web_ui.get("api_enabled", False))
     api_token = str(web_ui.get("api_token", "") or "")
@@ -4283,35 +4342,52 @@ async def api_room_api_toggle(room_id: str):
     """切换房间的 API 开关。开启时自动生成密钥（如无已有密钥）。"""
     import secrets as _secrets
 
-    raw = _load_room_raw_config(room_id)
-    if not raw:
-        return JSONResponse({"error": "room not found"}, status_code=404)
+    raw, cfg_path, err = _raw_config_guard(room_id)
+    if err is not None:
+        return err
 
     web_ui = _ensure_web_ui(raw)
     was_enabled = bool(web_ui.get("api_enabled", False))
     new_enabled = not was_enabled
     web_ui["api_enabled"] = new_enabled
 
+    # 开关与密钥都以**磁盘上实际写进去的内容**为准：以前关闭时 `new_key`
+    # 一直是空串，于是响应里 `has_key: false` —— 而 token 其实还留在文件里
+    existing_key = str(web_ui.get("api_token", "") or "")
     new_key = ""
     masked = ""
     if new_enabled:
         # 开启时：如果有旧 key 则保留，否则自动生成
-        existing = str(web_ui.get("api_token", "") or "")
-        if existing:
-            new_key = existing
+        if existing_key:
+            new_key = existing_key
         else:
             new_key = _secrets.token_hex(32)
             web_ui["api_token"] = new_key
+    has_key = bool(new_key or existing_key)
+    if new_key:
         t = new_key
         masked = t[:6] + "*" * (len(t) - 10) + t[-4:] if len(t) > 12 else "****"
 
-    _save_room_raw_config(room_id, raw)
-    logger.info("room %s API %s (token=%s)", room_id, "enabled" if new_enabled else "disabled", masked or "none")
+    if not _save_room_raw_config(room_id, raw):
+        # 绝不能回 ok=True：用户会以为「已关闭」/「新密钥可用」，而磁盘没变。
+        # 关闭失败的后果尤其严重 —— 外部接口仍然能被别人查到。
+        logger.error("房间 %s API %s 保存失败，磁盘内容未改变",
+                     room_id, "启用" if new_enabled else "关闭")
+        return JSONResponse(
+            {"ok": False, "api_enabled": was_enabled, "has_key": bool(existing_key),
+             "error": f"配置保存失败，API 开关没有生效（磁盘上仍是"
+                      f"{'开启' if was_enabled else '关闭'}状态）。"
+                      f"常见原因：config.yaml 只读 / 被其他程序占用 / 磁盘已满。"
+                      f"文件：{cfg_path}"},
+            status_code=500)
+
+    logger.info("room %s API %s (token=%s)", room_id,
+                "enabled" if new_enabled else "disabled", masked or ("已存在" if has_key else "none"))
 
     return {
         "ok": True,
         "api_enabled": new_enabled,
-        "has_key": bool(new_key),
+        "has_key": has_key,
         "key_masked": masked,
         "message": "API 已开启" if new_enabled else "API 已关闭",
     }
@@ -4322,16 +4398,27 @@ async def api_room_api_regenerate(room_id: str):
     """重新生成房间的 API 密钥。"""
     import secrets as _secrets
 
-    raw = _load_room_raw_config(room_id)
-    if not raw:
-        return JSONResponse({"error": "room not found"}, status_code=404)
+    raw, cfg_path, err = _raw_config_guard(room_id)
+    if err is not None:
+        return err
 
     new_key = _secrets.token_hex(32)
     web_ui = _ensure_web_ui(raw)
     web_ui["api_token"] = new_key
     web_ui["api_enabled"] = True
 
-    _save_room_raw_config(room_id, raw)
+    if not _save_room_raw_config(room_id, raw):
+        # 这条路径上「静默失败」最伤：新密钥只出现在响应里，用户会把它抄进
+        # overlay / 插件，而磁盘上还是旧密钥 —— 所有外部查询 401，
+        # 且界面上显示的就是那把「看起来对但从来不对」的新密钥。
+        logger.error("房间 %s API 密钥重新生成后保存失败，新密钥未落盘", room_id)
+        return JSONResponse(
+            {"ok": False,
+             "error": f"新密钥没能写入 {cfg_path}，已经丢弃（旧密钥仍然有效）。"
+                      f"常见原因：config.yaml 只读 / 被其他程序占用 / 磁盘已满。"
+                      f"请解决后重试"},
+            status_code=500)
+
     t = new_key
     masked = t[:6] + "*" * (len(t) - 10) + t[-4:] if len(t) > 12 else "****"
     logger.info("room %s API key regenerated", room_id)
@@ -11170,7 +11257,15 @@ createApp({
             if (!rid) return;
             try {
                 const res = await fetch(`/api/rooms/${rid}/api_config`);
-                if (!res.ok) return;
+                if (!res.ok) {
+                    // 配置文件坏了 / 房间不见了：不能默默 return，否则界面继续显示
+                    // 上一次读到的「已开启 + 旧密钥」，用户以为一切正常。
+                    let why = '';
+                    try { why = (await res.json()).error || ''; } catch (_) {}
+                    apiMsg.value = why || `读取 API 配置失败（HTTP ${res.status}）`;
+                    apiMsgOk.value = false;
+                    return;
+                }
                 const data = await res.json();
                 roomApiEnabled.value = data.api_enabled;
                 roomApiUrl.value = data.api_url || '';

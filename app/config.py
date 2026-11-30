@@ -303,6 +303,50 @@ def _validate_config_values(p: Path, raw: dict) -> None:
                 p, f"`web_ui.session_timeout` 不能小于 60 秒（当前 {stv}），"
                    "否则登录后立刻失效、编辑到一半就被踢下线")
 
+    # 轮询间隔：0 / 负数会被 `asyncio.sleep()` 当成「不用等」，变成死循环。
+    # 后果不是卡一下那么简单 —— 每秒几百次 `get_room_play_info()` 会立刻撞上
+    # B站 风控（-352），于是开播状态一直是「不知道」→ 永远不连弹幕 →
+    # 不收礼物、关键词也不回，而界面上机器人显示「运行中」。
+    #
+    # 上界故意给得很松（1 天）：故意每半小时查一次开播是**合法选择**，
+    # 只是「开播了要等一会儿才发现」。真正坏掉的是小于 1 秒这一端，
+    # 所以只在这一端严格。超过一天就不叫轮询了（等于永远不知道开没开播）。
+    exists, pi = _dig(raw, "runtime.poll_interval_seconds")
+    if exists and pi not in (None, ""):
+        try:
+            piv = float(pi)
+        except (TypeError, ValueError):
+            piv = None  # 类型错误上面已经报过
+        if piv is not None and not (1 <= piv <= 86400):
+            raise ConfigError(
+                p, f"`runtime.poll_interval_seconds`（轮询间隔）必须在 1–86400 秒之间，"
+                   f"当前是 {pi!r}。小于 1 秒会变成死循环狂打 B站 接口（触发风控后"
+                   f"收不到礼物、关键词也不回）；超过一天等于永远发现不了开播")
+
+    # 数据库 / 凭证路径：写成空串或者指到一个**目录**，得到的是
+    # `unable to open database file` / `未找到 B站 登录凭证` 这种指错方向的报错。
+    cfg_dir = p.resolve().parent
+    for dotted, label, default in (
+        ("storage.sqlite_path", "数据库文件", "data/bot.db"),
+        ("auth.credential_store_path", "凭证文件", "data/credential.json"),
+    ):
+        exists, val = _dig(raw, dotted)
+        if not exists or val is None:
+            continue
+        if not isinstance(val, str) or not val.strip():
+            raise ConfigError(
+                p, f"`{dotted}`（{label}）不能是空值，留空会被解析成配置目录本身。"
+                   f"删掉这一行用默认值 `{default}`，或填一个文件路径")
+        target = Path(val.strip())
+        if target.is_absolute():
+            resolved = target
+        else:
+            resolved = cfg_dir / target
+        if resolved.exists() and resolved.is_dir():
+            raise ConfigError(
+                p, f"`{dotted}`（{label}）指向了一个**目录**：{resolved}\n"
+                   f"这里要的是文件路径（例如 `{default}`），不是目录")
+
     # 必须是非空字符串的关键字段
     for dotted, label in (("bot_name", "机器人昵称"),):
         exists, val = _dig(raw, dotted)
@@ -621,17 +665,46 @@ def _parse_anchor_reply(raw: Any) -> list[AnchorExclusiveRule]:
     return rules
 
 
-def _ensure_int_keys(d: dict | None) -> dict[int, str] | None:
-    """将 YAML 加载后可能为字符串的 dict 键统一转为 int."""
+def _ensure_int_keys(d: Any, field: str = "features.welcome_templates_for_uids") -> dict[int, str] | None:
+    """把 `{uid: 模板}` 映射的键统一成 int，并丢掉不是「uid: 文本」的条目。
+
+    这个函数以前有三个能一路冒到 `load_config` 外面的形状，全都只得到一句
+    `配置项类型/取值不对：invalid literal for int() with base 10: ...` ——
+    既没说是哪个字段，也没说错在哪一行：
+
+      - 键不是数字（`张三: 欢迎`）→ except 分支里**又** `int(k)` 一次 → ValueError
+      - 整段写成列表 / 数字（`welcome_templates_for_uids: [a, b]`）→ `.items()` → AttributeError
+      - 值是 `None`（YAML 里 `123: ` 留空）→ `str(None)` = `"None"` →
+        **真的会在弹幕里发出 "None"**，而且没有任何报错
+
+    现在的行为：形状不对就跳过那一条（回落到默认模板），并留一条点名了字段的
+    warning。宁可少一条自定义欢迎语，也不能让整份配置加载失败或者发出 "None"。
+    """
     if not d:
         return None
+    if not isinstance(d, dict):
+        logging.getLogger("config").warning(
+            "%s 应该是「uid: 模板」的键值对，当前是 %s，已忽略整段",
+            field, type(d).__name__)
+        return None
     result: dict[int, str] = {}
+    skipped: list[str] = []
     for k, v in d.items():
         try:
-            result[int(k)] = str(v)
+            uid = int(k)
         except (ValueError, TypeError):
-            result[int(k) if isinstance(k, (int, str)) else 0] = str(v)
-    return result if result else None
+            skipped.append(str(k))
+            continue
+        # None / 空串 / 容器都不能当模板用（`str(None)` 会变成字面量 "None"）
+        if v is None or isinstance(v, (dict, list)) or not str(v).strip():
+            skipped.append(str(k))
+            continue
+        result[uid] = str(v)
+    if skipped:
+        logging.getLogger("config").warning(
+            "%s 里这些键不是「数字 uid: 文本模板」，已忽略：%s（其余 %d 条正常生效）",
+            field, ", ".join(skipped[:10]), len(result))
+    return result or None
 
 
 def _normalize_template_list(raw: Any) -> list[dict] | None:
