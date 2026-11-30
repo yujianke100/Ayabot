@@ -126,6 +126,11 @@ def main() -> int:
     hb_data = room / "data" / "bot_status.json"
     hb_root = room / "bot_status.json"
     me = os.getpid()
+    # 一个**真正独立**的活进程，扮演「trampoline 后面那个真正的解释器」。
+    # 不能用 `me`：心跳的 pid 是本进程时，新加的那条守卫会（正确地）判它不算
+    # 独立 Bot —— 那是同进程 Bot 的场景，不是这里要测的 trampoline 场景。
+    helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    time.sleep(0.8)
 
     def write_hb(target: Path, pid: int, age: float) -> None:
         target.write_text(json.dumps({"ts": int(time.time() - age), "pid": pid}),
@@ -137,13 +142,13 @@ def main() -> int:
     ok("data/ 下的心跳被读到（不是「没有心跳文件」）", "没有心跳文件" not in why, why)
 
     print("[2] 心跳 pid 与 pidfile pid 不同（trampoline）仍然算活着")
-    write_hb(hb_data, me, 1)
+    write_hb(hb_data, helper.pid, 1)
     alive, why = pm._pidfile_owner_is_live(room, DEAD_PID)
     ok("pidfile 指向已死进程、心跳指向活进程 → 活着", alive is True, why)
     ok("原因里说明了 pid 不同", "不同" in why or "pid" in why, why)
 
     print("[3] 心跳过期 → 判死")
-    write_hb(hb_data, me, pm._PIDFILE_HB_FRESH + 30)
+    write_hb(hb_data, helper.pid, pm._PIDFILE_HB_FRESH + 30)
     alive, why = pm._pidfile_owner_is_live(room, me)
     ok("心跳过期即使进程还活着也判死", alive is False, why)
 
@@ -157,7 +162,7 @@ def main() -> int:
     ok("没有心跳且进程已退出 → 死", alive is False, why)
 
     print("[1b] 老部署把心跳放在房间根目录也认")
-    write_hb(hb_root, me, 1)
+    write_hb(hb_root, helper.pid, 1)
     alive, why = pm._pidfile_owner_is_live(room, DEAD_PID)
     ok("房间根目录的心跳也能找到", alive is True, why)
     hb_root.unlink(missing_ok=True)
@@ -216,6 +221,73 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pass
 
+    print("[8c] 已经中招的机器：pidfile 早被删了，只剩孤儿 + 心跳")
+    # 这就是上一版把 31 对孤儿进程留下来的形状。升级到修好的版本后，
+    # 这些孤儿必须能被认出来（否则界面「已停止」、点启动变两个、点停止停不掉）。
+    orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(180)"])
+    time.sleep(1.0)
+    write_hb(hb_data, orphan.pid, 1)
+    pm._pidfile(ROOM).unlink(missing_ok=True)
+    ok("没有 pidfile 也认得出 Bot 在跑（_is_running）", pm._is_running(ROOM) is True)
+    ok("room_status 是 running", pm.room_status(ROOM) == "running")
+
+    spawned = pm.start_room(ROOM)
+    ok("点启动不会再起第二个（start_room 直接返回成功）", spawned is True)
+    ok("pidfile 没有被重新写成新进程", not pm._pidfile(ROOM).exists(),
+       pm._read_pid(ROOM))
+    ok("孤儿仍然只有那一个（没有新进程）", pid_alive(orphan.pid))
+
+    pm.stop_room(ROOM)
+    time.sleep(2.0)
+    ok("点停止能停掉没有 pidfile 的孤儿", not pid_alive(orphan.pid), orphan.pid)
+    try:
+        orphan.kill()
+    except Exception:  # noqa: BLE001
+        pass
+    hb_data.unlink(missing_ok=True)
+
+    print("[8d] 心跳过期就不认（别把刚崩的当活着）")
+    dead_hb_pid = 999998
+    write_hb(hb_data, dead_hb_pid, pm._PIDFILE_HB_FRESH + 60)
+    pm._pidfile(ROOM).unlink(missing_ok=True)
+    ok("心跳过期的孤儿不再算运行中", pm._is_running(ROOM) is False)
+    hb_data.unlink(missing_ok=True)
+
+    print("[8e] 心跳的 pid 是本进程时不能算「有 Bot 在跑」")
+    # 冻结 exe 里 Bot 是 WebUI 内的 asyncio Task，心跳 pid == WebUI 的 pid。
+    # 拿它当证据的话，点「停止」之后状态会永远停在 running
+    # （check_inprocess_bot 实测抓到过：stop_room_async -> True，status = running）。
+    write_hb(hb_data, me, 1)
+    pm._pidfile(ROOM).unlink(missing_ok=True)
+    ok("本进程写的心跳不算独立 Bot（_is_running）", pm._is_running(ROOM) is False)
+    alive, why = pm._pidfile_owner_is_live(room, me)
+    ok("_pidfile_owner_is_live 也不认本进程的心跳（pid 指向本进程）",
+       alive is False, why)
+
+    print("[8f] stop_room 绝不能杀本进程（心跳 pid == WebUI 自己的时候）")
+    # 需要一个「pidfile 指向的活进程」让存活判定成立，否则这条守卫根本走不到。
+    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    time.sleep(0.8)
+    write_hb(hb_data, me, 1)
+    pm._pidfile(ROOM).write_text(str(victim.pid), encoding="utf-8")
+    killed: list[int] = []
+    real_kill = pm._kill_by_pid
+
+    def spy(pid: int, rid: str) -> None:
+        killed.append(int(pid))
+
+    pm._kill_by_pid = spy  # type: ignore[assignment]
+    try:
+        pm.stop_room(ROOM)
+    finally:
+        pm._kill_by_pid = real_kill  # type: ignore[assignment]
+    ok("没有对我们自己的 pid 发 taskkill", me not in killed, killed)
+    try:
+        victim.kill()
+    except Exception:  # noqa: BLE001
+        pass
+    hb_data.unlink(missing_ok=True)
+
     print("[7] 真死掉的 pidfile 要被清掉")
     pm._pidfile(ROOM).write_text(str(DEAD_PID), encoding="utf-8")
     write_hb(hb_data, DEAD_PID, pm._PIDFILE_HB_FRESH + 60)
@@ -223,6 +295,10 @@ def main() -> int:
     ok("残留 pidfile 被清理", cleaned >= 1 and not pm._pidfile(ROOM).exists(), cleaned)
     hb_data.unlink(missing_ok=True)
 
+    try:
+        helper.kill()
+    except Exception:  # noqa: BLE001
+        pass
     shutil.rmtree(tmp, ignore_errors=True)
 
     print()

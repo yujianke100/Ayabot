@@ -106,20 +106,33 @@ def main() -> int:
         ok("心跳过期 10 分钟 -> 按残留清掉（不然房间永远显示运行中）",
            not (base / "bot.pid").exists())
 
-        # PID 复用：pidfile 指向一个活进程，但心跳说那是别的 Bot
+        # PID 复用：pidfile 里的 pid 被别的程序占了，而心跳早就停了。
+        # **判据是心跳**，不是「pid 活着」—— 心跳过期就说明这个房间没有 Bot 在干活。
         (base / "bot.pid").write_text(str(alive.pid), encoding="utf-8")
         (base / "bot_status.json").write_text(
-            json.dumps({"pid": alive.pid + 1, "ts": int(time.time())}), encoding="utf-8")
+            json.dumps({"pid": alive.pid + 1, "ts": int(time.time()) - 600}), encoding="utf-8")
         pm.cleanup_all_stale_pidfiles()
-        ok("心跳 pid 对不上 -> 按残留删掉（防 PID 复用误判 running）",
+        ok("心跳早就过期 + pidfile 的 pid 被别人复用 -> 按残留删掉",
            not (base / "bot.pid").exists())
 
-        # 心跳文件缺失：无法证明活着。**必须清掉** —— 留着的代价是「房间永远
-        # 显示运行中、自动启动永远跳过它」，那比多起一个 Bot 更难查。
+        # 心跳文件缺失：分两种，**不能一律清掉**。
+        # 这个分支以前的写法是「没有心跳 = 无法证明活着 = 删」。实测的后果是：
+        # `cleanup_all_stale_pidfiles()` 在 WebUI 启动 3 秒后就跑，而 Bot 从
+        # Popen 到写出第一份心跳之间有一个窗口 —— 删掉它之后界面显示「已停止」，
+        # 再起一个，同一个直播间两个 Bot、旧那个 pidfile 没了谁都停不掉。
+        # 现在：pidfile 很新 → 保留（刚启动）；pidfile 很久没更新 → 清掉（PID 复用）。
         (base / "bot.pid").write_text(str(alive.pid), encoding="utf-8")
         (base / "bot_status.json").unlink(missing_ok=True)
         pm.cleanup_all_stale_pidfiles()
-        ok("没有心跳文件 -> 清掉（无法证明活着，不能让它永远占着「运行中」）",
+        ok("没有心跳但 pidfile 是刚写的（Bot 刚启动）-> 保留，不许起第二个 Bot",
+           (base / "bot.pid").exists())
+
+        (base / "bot.pid").write_text(str(alive.pid), encoding="utf-8")
+        (base / "bot_status.json").unlink(missing_ok=True)
+        old = time.time() - pm._STALE_PIDFILE_GRACE - 60
+        os.utime(base / "bot.pid", (old, old))
+        pm.cleanup_all_stale_pidfiles()
+        ok("没有心跳且 pidfile 很旧 -> 清掉（PID 复用不许永远占着「运行中」）",
            not (base / "bot.pid").exists())
 
         # 坏 pidfile（乱码）不能抛

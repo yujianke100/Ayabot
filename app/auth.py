@@ -276,6 +276,12 @@ class AuthManager:
         p = self._accounts_credential_path(str(self.config.account_uid or ""))
         if p is not None:
             paths.append(p)
+        else:
+            # 没绑定账号时读的是「唯一那个账号」的文件，签名/热更新也必须看它，
+            # 否则用户扫码后这里永远认为「文件没变」→ 不拾取 → 只能重启房间。
+            only = self._single_account_credential_path()
+            if only is not None:
+                paths.append(only)
         paths.append(Path(self.config.auth.credential_store_path))
         return paths
 
@@ -400,11 +406,45 @@ class AuthManager:
         if accounts_path is not None and accounts_path.exists():
             return self._load_credential_file(accounts_path)
 
+        # **房间没绑定账号时**（新建房间默认 `account_uid` 就是空：创建对话框里
+        # 没选账号，或者当时还没有任何账号）上面那个路径根本算不出来，于是只读
+        # 房间自己的 `data/credential.json` —— 而扫码登录写的是
+        # `accounts/<uid>/credential.json`。用户按红条提示扫了码、界面说
+        # 「凭据已保存」，机器人还是「未找到登录凭证」，再扫还是这样。
+        # 只有一个账号时直接用它（这就是用户的意图）；有多个账号时必须让用户
+        # 明确选一个 —— 瞎猜会拿别的号去发弹幕。
+        only = self._single_account_credential_path()
+        if only is not None:
+            return self._load_credential_file(only)
+
         # 降级到旧的 per-room 路径
         path = Path(self.config.auth.credential_store_path)
         if path.exists():
             return self._load_credential_file(path)
         return None
+
+    def _accounts_root(self) -> Optional[Path]:
+        """`<root>/accounts/`；路径形状不是标准部署时返回 None。"""
+        store_path = Path(self.config.auth.credential_store_path)
+        if not store_path.is_absolute():
+            return None
+        # 和 `_accounts_credential_path` 用同一个形状判断：
+        #   <root>/rooms/<room>/data/credential.json  →  上 4 级 = <root>
+        if store_path.parent.name != "data" or store_path.parent.parent.parent.name != "rooms":
+            return None
+        return store_path.parent.parent.parent.parent / "accounts"
+
+    def _single_account_credential_path(self) -> Optional[Path]:
+        """`accounts/` 下**恰好只有一个**账号时返回它的 credential.json。"""
+        root = self._accounts_root()
+        if root is None:
+            return None
+        try:
+            found = [d / "credential.json" for d in root.iterdir()
+                     if d.is_dir() and (d / "credential.json").is_file()]
+        except OSError:
+            return None
+        return found[0] if len(found) == 1 else None
 
     def _load_credential_file(self, path: Path) -> Optional[Credential]:
         try:

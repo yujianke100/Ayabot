@@ -227,11 +227,36 @@ def main() -> int:
         # 凭据有三条写入路径：老扫码保存（accounts/<uid>/ + 旧路径兜底）、
         # 账号页扫码保存、以及 auth.py 的刷新落盘。全部必须原子写，
         # 且不允许再出现 `credential.json").write_text(` 这种裸写。
+        #
+        # **用 AST 判，不要用字面量**：之前这里断言 `atomic_write_text(acc_dir /
+        # "credential.json"` 出现两次，后来为了区分两种写入结果把路径提成了变量
+        # `acc_path`，断言立刻假红 —— 代码却是对的（原子写、且更严格）。
+        import ast as _ast
+        srv_tree = _ast.parse(src)
+        # 扫码保存写两个位置：`acc_path`（accounts/<uid>/credential.json）与
+        # `legacy_path`（<config>/data/credential.json）。路径提成了变量，
+        # 所以按**参数名**认，而不是按字符串 "credential" 认。
+        _CRED_TARGETS = ("credential", "acc_path", "legacy_path")
+        atomic_calls: list[str] = []
+        bare_writes: list[str] = []
+        for node in _ast.walk(srv_tree):
+            if not isinstance(node, _ast.Call):
+                continue
+            fn = node.func
+            name = fn.attr if isinstance(fn, _ast.Attribute) else (
+                fn.id if isinstance(fn, _ast.Name) else "")
+            seg = _ast.get_source_segment(src, node) or ""
+            first = _ast.get_source_segment(src, node.args[0]) if node.args else ""
+            if name == "atomic_write_text" and any(t in first for t in _CRED_TARGETS):
+                atomic_calls.append(first[:40])
+            elif name == "write_text" and any(t in seg for t in _CRED_TARGETS):
+                bare_writes.append(seg[:60])
+        # 扫码保存要写两个位置（accounts/ 与兼容路径），刷新落盘在 auth.py
         ok("凭证写入全部原子写",
-           src.count('atomic_write_text(acc_dir / "credential.json"') >= 2
-           and "atomic_write_text(legacy_path" in src
-           and 'credential.json").write_text(' not in src
-           and "atomic_write_text(path, json.dumps(payload" in auth_src)
+           len(atomic_calls) >= 2
+           and not bare_writes
+           and "atomic_write_text(path, json.dumps(payload" in auth_src,
+           f"atomic={len(atomic_calls)} bare={bare_writes[:2]}")
         ok("新建房间校验房间号", 'if not _valid_ident(room_id):' in src)
     finally:
         server.should_exit = True

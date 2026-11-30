@@ -2418,28 +2418,60 @@ async def api_bili_login_save(request: Request):
     # 于是「扫码成功、保存成功、机器人还是说凭证失效」，只能一遍遍重扫。
     # 原子写：文件被截断 = 凭证直接失效，且原文件已没了，只能重新扫码。
     written: list[str] = []
+    acc_path = _get_account_dir(uid) / "credential.json"
+    acc_ok = False
+    acc_err = ""
     try:
-        acc_dir = _get_account_dir(uid)
-        acc_dir.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(acc_dir / "credential.json",
-                          json.dumps(payload, ensure_ascii=False, indent=2))
-        written.append(str(acc_dir / "credential.json"))
+        _get_account_dir(uid).mkdir(parents=True, exist_ok=True)
+        atomic_write_text(acc_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        acc_ok = True
+        written.append(str(acc_path))
     except Exception as exc:  # noqa: BLE001
+        acc_err = f"{type(exc).__name__}: {exc}"
         logger.warning("save credential to accounts/%s failed: %s", uid, exc)
     # 同时保留旧路径，单房间/老部署仍在读它
     legacy_path = Path(_CONFIG_YAML_PATH).parent / "data" / "credential.json"
+    legacy_ok = False
     try:
         legacy_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(legacy_path, json.dumps(payload, ensure_ascii=False, indent=2))
+        legacy_ok = True
         written.append(str(legacy_path))
     except Exception as exc:  # noqa: BLE001
         logger.warning("save legacy credential failed: %s", exc)
+
+    # **accounts/ 才是机器人的第一优先读取位置**（`_load_stored_credential`）。
+    # 它写失败而旧文件还在时，兼容路径写得再成功也没用：机器人读到的仍是旧凭据，
+    # 用户会看到「扫码成功了、保存成功了，机器人还说凭证失效」—— 然后一遍遍重扫。
+    # 所以这种情况必须明确报失败，并且**不弹掉登录会话**（用户可以再点一次）。
+    if not acc_ok and acc_path.exists():
+        return JSONResponse(
+            {"ok": False,
+             "error": f"凭据没能写入账号目录（{acc_path}），磁盘上还是上一次的旧凭据，"
+                      f"机器人会继续用它。常见原因：文件被杀毒/同步软件占用、目录只读、"
+                      f"磁盘已满。请处理后重新点「保存」。",
+             "detail": acc_err},
+            status_code=500)
     if not written:
-        return {"ok": False, "error": "凭据没能写到任何位置"}
+        return JSONResponse(
+            {"ok": False, "error": f"凭据没能写到任何位置：{acc_err}"}, status_code=500)
 
     _BILI_LOGIN_SESSIONS.pop(session_id, None)
 
-    return {"ok": True, "message": "凭据已保存"}
+    if not legacy_ok:
+        # 兼容路径没写上：老部署 / 单房间模式可能仍在读它（读到的是旧文件）
+        logger.warning("兼容路径凭据写入失败（%s），老部署可能仍读到旧凭据", legacy_path)
+
+    if not acc_ok:
+        # 账号目录里本来就没有文件 → 机器人会降级读兼容路径，能用。
+        # 但要说清楚写的是哪一份，免得以后排查时对不上。
+        logger.warning("凭证只写进了兼容路径（%s），账号目录写入失败：%s",
+                       legacy_path, acc_err)
+        return {"ok": True,
+                "message": "凭据已保存（账号目录不可写，已写进兼容路径）",
+                "path": str(legacy_path), "account_dir_failed": True}
+
+    return {"ok": True, "message": "凭据已保存", "path": str(acc_path)}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -7476,12 +7508,26 @@ INDEX_HTML = r"""<!DOCTYPE html>
              class="bg-red-50 border border-red-200 rounded-xl p-4 mb-4 flex items-start gap-3">
             <div class="text-2xl">⚠️</div>
             <div class="flex-1">
-                <div class="font-bold text-red-700 text-sm">B站 登录凭证已失效，机器人需要重新登录才能发弹幕/统计礼物</div>
+                <div class="font-bold text-red-700 text-sm">
+                    <template v-if="!selectedRoom.account_uid">这个房间还没关联 B站 账号</template>
+                    <template v-else>B站 登录凭证已失效，机器人需要重新登录才能发弹幕/统计礼物</template>
+                </div>
                 <div class="text-xs text-red-600 mt-1">
-                    {{ selectedRoom.auth_reason || 'Cookie 已过期或被踢下线' }}
+                    <!-- 未关联账号时，`auth_reason` 是「未找到 B站 登录凭证」——
+                         照着它去扫码会一直循环：扫码写的是账号目录下的凭据，
+                         而没绑定账号的房间根本不读那里。必须先把真正要做的
+                         那一步说出来。 -->
+                    <template v-if="!selectedRoom.account_uid">
+                        房间的 B站 账号是空的，机器人不知道该用哪个账号，所以读不到任何凭据。
+                        请先在下方「B站 账号」里选一个账号（只有一个账号时会自动沿用）。
+                    </template>
+                    <template v-else>{{ selectedRoom.auth_reason || 'Cookie 已过期或被踢下线' }}</template>
                 </div>
                 <div class="text-xs text-gray-600 mt-1">
-                    机器人进程保持运行中，扫码登录成功后会自动恢复，无需重启房间。
+                    <template v-if="!selectedRoom.account_uid">
+                        还没有账号？先在「用户管理 → B站账号」扫码登录，然后回到这个房间选上它。
+                    </template>
+                    <template v-else>机器人进程保持运行中，扫码登录成功后会自动恢复，无需重启房间。</template>
                 </div>
             </div>
             <button @click="goRelogin()"

@@ -80,6 +80,10 @@ def _rooms_dir_path() -> Path:
 #: 「心跳还算新鲜」的阈值：Bot 每 15 秒写一次心跳，90 秒没更新基本就死了。
 _PIDFILE_HB_FRESH = 90.0
 
+#: **一个心跳都没有**时，pidfile 还能算「刚启动」的时限。
+#: 超过这个时间还没写出第一份心跳，那个 pid 基本就是被别的程序复用了。
+_STALE_PIDFILE_GRACE = 600.0
+
 
 def _heartbeat_candidates(room_dir: Path) -> list[Path]:
     """心跳文件可能出现的位置（**按优先级**）。
@@ -156,13 +160,24 @@ def _pidfile_owner_is_live(d: Path, pid: Optional[int]) -> tuple[bool, str]:
         return False, "pidfile 内容不可解析"
     hb = _read_heartbeat(d)
     if not isinstance(hb, dict):
-        # 没有心跳：老版本、或者进程在写第一份心跳之前就死了。
-        # 这里只能用 pid 判断 —— 宁可多留一个 pidfile（后果是界面显示运行中、
-        # 180 秒无心跳后由守护进程接管），也不能误删活 Bot 的 pidfile
-        # （后果是同一个直播间两个 Bot、统计翻倍、旧 Bot 停不掉）。
-        if _pid_alive(pid):
-            return True, f"没有心跳文件，但 pid={pid} 存活"
-        return False, "没有心跳文件且进程已退出"
+        # 没有心跳：要么刚启动（还没来得及写第一份），要么这个 pid 已经被别的
+        # 程序复用了。
+        # **不能一律判死**：`cleanup_all_stale_pidfiles()` 在 WebUI 启动 3 秒后
+        # 就跑，而 Bot 进程从 Popen 到第一次写心跳之间有一个窗口 —— 删掉它
+        # 就是「同一房间两个 Bot、旧那个停不掉」。
+        # 也不能无限期判活：那样 PID 被复用时会永远显示「运行中」、自动启动
+        # 永远跳过它。所以用 pidfile 的年龄做上界。
+        if not _pid_alive(pid):
+            return False, "没有心跳文件且进程已退出"
+        try:
+            age = time.time() - (d / "bot.pid").stat().st_mtime
+        except OSError:
+            age = 0.0
+        if age <= _STALE_PIDFILE_GRACE:
+            return True, (f"没有心跳文件，但 pid={pid} 存活且 pidfile 是 {int(age)}s "
+                          f"前写的（可能刚启动，还没写出第一份心跳）")
+        return False, (f"没有心跳文件，pid={pid} 虽存活但 pidfile 已 {int(age)}s "
+                       f"没更新过（多半是 PID 被复用了）")
     try:
         hb_pid = int(hb.get("pid") or 0)
         hb_ts = float(hb.get("ts") or 0)
@@ -171,6 +186,12 @@ def _pidfile_owner_is_live(d: Path, pid: Optional[int]) -> tuple[bool, str]:
     age = time.time() - hb_ts
     if hb_ts <= 0 or age > _PIDFILE_HB_FRESH:
         return False, f"心跳已 {int(age)}s 未更新"
+    # 心跳是本进程写的（冻结 exe 的同进程 Bot）：它证明不了「另有一个 Bot 子进程
+    # 活着」。同进程 Bot 停掉之后心跳还在，若拿它当证据，房间会永远显示运行中。
+    if hb_pid == os.getpid():
+        if pid != os.getpid() and _pid_alive(pid):
+            return True, f"pid={pid} 存活（心跳由本进程写入，不参与判断）"
+        return False, "心跳来自本进程（同进程 Bot 已停止），pidfile 指向的进程也不是独立 Bot"
     if hb_pid and hb_pid != pid and _pid_alive(hb_pid):
         return True, f"心跳 pid={hb_pid}（与 pidfile={pid} 不同，启动器/解释器分离）心跳 {int(age)}s 前"
     if _pid_alive(pid):
@@ -761,14 +782,31 @@ def _is_running(room_id: str) -> bool:
 
     # 2) 检查 PID 文件
     pid = _read_pid(room_id)
-    if pid is None:
-        return False
+    if pid is not None:
+        if _pid_alive(pid):
+            return True
+        # PID 文件残留，清理
+        _pidfile(room_id).unlink(missing_ok=True)
 
-    if _pid_alive(pid):
-        return True
-
-    # PID 文件残留，清理
-    _pidfile(room_id).unlink(missing_ok=True)
+    # 3) pidfile 没了但心跳还新鲜 —— **不能**当成「已停止」。
+    # 这正是上一版的破坏后果：`cleanup_all_stale_pidfiles()` 把活 Bot 的
+    # pidfile 删掉之后，界面显示「已停止」、自动恢复又起一个，
+    # 而旧 Bot 还在收礼物。用户升级到修好的版本后，机器上可能**已经**躺着
+    # 这种孤儿（它们的 pidfile 早就被删了），所以这里必须能从心跳把它认回来，
+    # 否则「停止」永远停不掉它（stop_room 里也要在没有 pidfile 时照样杀心跳进程）。
+    #
+    # 「心跳的 pid 是本进程」这一种不在这儿挡，由 `_pidfile_owner_is_live()` 负责：
+    # 冻结 exe 里 Bot 是 WebUI 进程内的 asyncio Task，心跳的 pid 就是 WebUI 自己
+    # 的 pid —— 那是永远活着的进程，不能当「有 Bot 在跑」的证据（同进程 Bot 的
+    # 存活由上面的 `_inproc_is_running()` 管）。放在一处才有专属的反向验证。
+    room_dir = _rooms_dir_path() / room_id
+    hb_pid = _heartbeat_pid(room_dir)
+    if hb_pid:
+        alive, why = _pidfile_owner_is_live(room_dir, hb_pid)
+        if alive and _pid_alive(hb_pid):
+            logger.debug("room %s 没有 pidfile，但心跳显示 Bot 仍在运行（%s）",
+                         room_id, why)
+            return True
     return False
 
 
