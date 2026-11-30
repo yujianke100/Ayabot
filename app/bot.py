@@ -215,7 +215,9 @@ class LiveRobot:
         self._admin_uids: set[int] = set()
         self._periodic_task: Optional[asyncio.Task[None]] = None
         self._keyword_reply_cooldown_ts: dict[int, float] = {}
-
+        #: 「盲盒统计为 0」的告警去重键。一个月的第一次告警值得看，
+        #: 每个观众都敲一次同样的提示就是噪音 —— 按 scope 去重。
+        self._blindbox_zero_warned: set[str] = set()
         # 弹幕去重：(uid, text) -> 上次记录时间戳
         self._recent_danmaku: dict[tuple[int, str], float] = {}
         # 三张去重表的「距上次整表清扫还有几条」计数。必须在这里初始化：
@@ -1915,6 +1917,12 @@ class LiveRobot:
                 if uid == self.config.anchor_uid or self._has_control_permission(uid, moderator_hint):
                     total = self.store.get_monthly_total_blindbox(month=month_key)
                     blind_count, cost_total, actual_total, profit_total = total
+                    if blind_count <= 0:
+                        # 主播视角以前也回「共0个，花费0，收益0」——见 _blindbox_empty_reply
+                        text_out = self._blindbox_empty_reply("month", month_key=month_key)
+                        self.logger.info("blindbox reply: %s", text_out)
+                        await self._enqueue_reply(text=text_out, reply_uid=uid)
+                        return
                     tmpl = self.config.features.blindbox_result_monthly
                     text_out = tmpl.replace("{count}", _num(str(blind_count))).replace("{cost}", _num(str(cost_total))).replace("{profit}", _num(str(profit_total)))
                 else:
@@ -1957,6 +1965,12 @@ class LiveRobot:
                 if uid == self.config.anchor_uid or self._has_control_permission(uid, moderator_hint):
                     total = self.store.get_today_total_blindbox(today_start, today_end)
                     blind_count, cost_total, actual_total, profit_total = total
+                    if blind_count <= 0:
+                        text_out = self._blindbox_empty_reply(
+                            "today", day_start=today_start, day_end=today_end)
+                        self.logger.info("today blindbox reply: %s", text_out)
+                        await self._enqueue_reply(text=text_out, reply_uid=uid)
+                        return
                     tmpl = self.config.features.blindbox_result_today
                     text_out = tmpl.replace("{count}", _num(str(blind_count))).replace("{cost}", _num(str(cost_total))).replace("{profit}", _num(str(profit_total)))
                 else:
@@ -2435,6 +2449,60 @@ class LiveRobot:
         if uid in self._admin_uids:
             return True
         return moderator_hint
+
+    def _blindbox_empty_reply(self, scope: str, *, month_key: str = "",
+                              day_start: int = 0, day_end: int = 0) -> str:
+        """整月/当天一件盲盒都没有时该回什么。
+
+        以前主播/超管那条分支**无条件**套 `blindbox_result_monthly` 模板，于是
+        「这个月一件礼物都没收到」和「收到了礼物但没人开盲盒」都回
+        「共0个，花费0，收益0」——用户看到一排 0 只会以为统计坏了
+        （真实反馈原话：「关键词可以触发查看统计，但是所有统计都是 0」）。
+        普通观众那条分支早就分开了（`blindbox_no_gift` / `blindbox_no_blindbox`），
+        这里把主播分支补上同一口径。
+
+        另外：第一次遇到「有礼物但零盲盒」时打一条点名礼物名的 WARNING。
+        B站 换事件名或换盲盒字段时，统计会**静静地**变成 0（以前 SEND_GIFT 带
+        后缀、SEND_GIFT_V2 走 protobuf 都是这种形态）；日志里点名「收到了
+        辣条×120、小心心×30，但一件都没识别成盲盒」，维护者才能一眼分清
+        「这个月确实没人开盲盒」和「我们又漏了一个字段」。
+        """
+        if scope == "today":
+            counts = self.store.get_today_gift_activity(day_start, day_end)
+        else:
+            counts = self.store.get_monthly_gift_activity(month_key)
+        event_count, gift_num = counts
+        if event_count <= 0:
+            return self.config.features.blindbox_no_gift
+
+        # 有礼物、但零盲盒 —— 值得记一次
+        warned = getattr(self, "_blindbox_zero_warned", None)
+        if warned is None:
+            # `LiveRobot.__new__()` 造的实例（若干自检脚本这么用）没有 __init__，
+            # 这里补一个，别让「零盲盒」这条分支直接抛 AttributeError。
+            warned = self._blindbox_zero_warned = set()
+        warn_key = f"{scope}:{month_key or day_start}"
+        if warn_key in warned:
+            return self.config.features.blindbox_no_blindbox
+        warned.add(warn_key)
+        # 集合要有上界：房间连开几个月、每天问一次也不能无限涨
+        if len(warned) > 64:
+            self._blindbox_zero_warned = warned = {warn_key}
+        try:
+            if scope == "today":
+                names = self.store.get_today_gift_name_counts(day_start, day_end, limit=8)
+            else:
+                names = self.store.get_monthly_gift_name_counts(month_key, limit=8)
+        except Exception as exc:  # noqa: BLE001
+            names = []
+            self.logger.debug("查询礼物名失败（不影响回复）: %s", exc)
+        detail = "、".join(f"{n}×{c}" for n, c in names) or "（无名称）"
+        self.logger.warning(
+            "盲盒统计为 0，但%s收到 %s 条 / %s 件礼物：%s"
+            " —— 若直播间确实有人开过盲盒，说明盲盒事件/字段又变了（统计不会报错，只会全是 0）",
+            "今天" if scope == "today" else f"{month_key} 整月",
+            event_count, gift_num, detail)
+        return self.config.features.blindbox_no_blindbox
 
     def _apply_keyword_filter(self, text: str) -> str | None:
         """Apply keyword filter rules to text. Returns filtered text or None if blocked."""

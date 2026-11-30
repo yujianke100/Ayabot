@@ -578,6 +578,58 @@ class StatsStore:
             return 0, 0
         return int(row[0]), int(row[1])
 
+    def get_monthly_gift_activity(self, month: str) -> tuple[int, int]:
+        """整月「有多少条 / 多少件」礼物（不分人）。
+
+        只用来在盲盒统计为 0 时**区分**「这个月没收到礼物」和「收到了但不是盲盒」。
+        以前主播敲 `#盲盒统计` 两种情况都回「共0个，花费0，收益0」——
+        用户看到一排 0 只会以为统计坏了（真实反馈原话：「关键词能触发、
+        但所有统计都是 0」）。
+        """
+        row = self._conn.execute(
+            """
+            SELECT COUNT(1), COALESCE(SUM(gift_num), 0)
+            FROM gift_events
+            WHERE month = ? AND event_type = 'SEND_GIFT'
+            """,
+            (month,),
+        ).fetchone()
+        if row is None:
+            return 0, 0
+        return int(row[0]), int(row[1])
+
+    def get_monthly_gift_name_counts(self, month: str, limit: int = 8) -> list[tuple[str, int]]:
+        """整月礼物名 + 件数（降序，最多 limit 条）。
+
+        给「收到了礼物但一件都没识别成盲盒」的告警用：日志里点名是哪几种礼物，
+        才能判断是 B站 换了事件/字段，还是这个月确实没人开盲盒。
+        """
+        return self._gift_name_counts("month = ? AND event_type = 'SEND_GIFT'", (month,), limit)
+
+    def get_today_gift_name_counts(
+        self, start_ts: int, end_ts: int, limit: int = 8,
+    ) -> list[tuple[str, int]]:
+        """当天礼物名 + 件数（用途同 get_monthly_gift_name_counts）。"""
+        return self._gift_name_counts(
+            "ts >= ? AND ts < ? AND event_type = 'SEND_GIFT'",
+            (start_ts, end_ts), limit)
+
+    def _gift_name_counts(self, where: str, params: tuple, limit: int) -> list[tuple[str, int]]:
+        if limit <= 0:
+            return []
+        rows = self._conn.execute(
+            f"""
+            SELECT gift_name, COALESCE(SUM(gift_num), 0) AS n
+            FROM gift_events
+            WHERE {where}
+            GROUP BY gift_name
+            ORDER BY n DESC
+            LIMIT ?
+            """,
+            (*params, int(limit)),
+        ).fetchall()
+        return [(str(r[0]), int(r[1])) for r in rows]
+
     def get_monthly_blindbox_rank(self, month: str, limit: int = 10) -> list[tuple[str, int, int, int, int]]:
         rows = self._conn.execute(
             """
@@ -732,6 +784,20 @@ class StatsStore:
             """,
             (start_ts, end_ts, uid),
         ).fetchone()
+        return int(row[0]), int(row[1])
+
+    def get_today_gift_activity(self, start_ts: int, end_ts: int) -> tuple[int, int]:
+        """当天「有多少条 / 多少件」礼物（不分人）。用途同 get_monthly_gift_activity。"""
+        row = self._conn.execute(
+            """
+            SELECT COUNT(1), COALESCE(SUM(gift_num), 0)
+            FROM gift_events
+            WHERE ts >= ? AND ts < ? AND event_type = 'SEND_GIFT'
+            """,
+            (start_ts, end_ts),
+        ).fetchone()
+        if row is None:
+            return 0, 0
         return int(row[0]), int(row[1])
 
     def record_danmaku(self, ts: int, uid: int, uname: str, content: str, max_entries: int = 1000) -> None:

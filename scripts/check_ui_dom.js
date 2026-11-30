@@ -252,30 +252,47 @@ async function main() {
     // 1.5) 给预览房间造一点真实数据：导出页的日历只让「有数据的日子」可选，
     //      空库的话「全选当月」永远是 1 天，这条路径就等于没测。
     //      用真 StatsStore 写，确保 DB 结构与生产一致（不手写 SQL）。
+    //
+    //      **日期必须钉在当月内部，不能用 now - 86400*i**：月初 1~3 号跑的话那几天
+    //      全落到上个月 → 当月日历 0 天有数据 →「全选当月」只剩默认的今天，
+    //      断言变成看日历日子波动（2026-12-01 实测就是 1 天、红了）。
+    //      再额外往**上个月**塞两天，用来验「翻到上个月能不能选」这条跨年路径。
+    const nowD = new Date();
+    const thisMonthDays = new Date(nowD.getFullYear(), nowD.getMonth() + 1, 0).getDate();
+    const seedThisMonth = [...new Set([1, 10, Math.min(20, thisMonthDays), nowD.getDate()])]
+      .filter((d) => d >= 1 && d <= thisMonthDays).sort((a, b) => a - b);
+    // `new Date(y, -1, 1)` 会被 JS 归一成上一年的 12 月，1 月跑也不会错
+    const prevRef = new Date(nowD.getFullYear(), nowD.getMonth() - 1, 1);
+    const prevMonthDays = new Date(prevRef.getFullYear(), prevRef.getMonth() + 1, 0).getDate();
+    const seedPrevMonth = [...new Set([prevMonthDays, Math.max(1, prevMonthDays - 5)])].sort((a, b) => a - b);
+    const seedRows = [
+      ...seedThisMonth.map((d) => [nowD.getFullYear(), nowD.getMonth() + 1, d]),
+      ...seedPrevMonth.map((d) => [prevRef.getFullYear(), prevRef.getMonth() + 1, d]),
+    ];
     const seedPy = path.join(SCRATCH, `seed_${process.pid}.py`);
     fs.mkdirSync(SCRATCH, { recursive: true });
     fs.writeFileSync(seedPy, `
-import sys, time, json
+import sys, json, datetime
 from pathlib import Path
 sys.path.insert(0, ${JSON.stringify(ROOT)})
 from app.storage import GiftEvent, StatsStore
 db = Path(${JSON.stringify(DATA_DIR)}) / "bot.db"
 db.parent.mkdir(parents=True, exist_ok=True)
 st = StatsStore(str(db))
-now = int(time.time())
-rows = [("辣条", 3, 300), ("小花花", 1, 100), ("情书", 1, 5200)]
-for i, (name, num, coin) in enumerate(rows):
-    ts = now - 86400 * (i + 1)
+names = [("辣条", 3, 300), ("小花花", 1, 100), ("情书", 1, 5200)]
+rows = ${JSON.stringify(seedRows)}
+for i, (y, m, d) in enumerate(rows):
+    name, num, coin = names[i % len(names)]
+    ts = int(datetime.datetime(y, m, d, 12, 0, 0).timestamp())
     payload = {"giftName": name, "num": num, "total_coin": coin}
     st.record_gift_event(GiftEvent(
-        ts=ts, month=time.strftime("%Y-%m", time.localtime(ts)), uid=1234 + i,
+        ts=ts, month="%04d-%02d" % (y, m), uid=1234 + i,
         uname="观众" + str(i), event_type="SEND_GIFT", gift_name=name, gift_num=num,
         is_blind_box=0, blind_box_cost=0, actual_value=coin // 100, profit_value=0,
         raw_json=json.dumps(payload, ensure_ascii=False)))
-    # 让用户维度也有日期（导出页按 UID 查询时要用）
 if hasattr(st, "close"):
     st.close()
-print("seeded", db)
+print("seeded", rows)
 `, 'utf8');
     const seed = require('child_process').spawnSync(py, [seedPy], { cwd: ROOT, encoding: 'utf8' });
     if (seed.status !== 0) {
@@ -989,6 +1006,55 @@ print("seeded", db)
     check('日历画出了日期格子（28~31 天）', dayCells >= 28 && dayCells <= 31, dayCells);
 
     if (calOpen) {
+      // 日历标题必须是「YYYY年M月」，M 只能是 1..12。
+      // 这里专门覆盖跨年：12 月点「>」看 1 月、1 月点「<」看 12 月。
+      // 原实现模板里直接 `calMonth++` / `calMonth--`，会得到 12/-1 →
+      // 标题「2026年13月」/「2026年0月」，ymd 拼成 2026-13-xx / 2026-00-xx，
+      // 跟真实日期全对不上 → 那个月 0 天可选（翻页等于死路）。
+      const calLabel = () => cdp.eval(`(() => {
+        const s = [...document.querySelectorAll('span.text-sm.font-bold')]
+          .map(n => (n.textContent || '').trim())
+          .find(t => /^\\d+年\\d+月$/.test(t));
+        return s || '';
+      })()`);
+      const calArrow = (which) => cdp.eval(`(() => {
+        const span = [...document.querySelectorAll('span.text-sm.font-bold')]
+          .find(s => /^\\d+年\\d+月$/.test((s.textContent || '').trim()));
+        if (!span) return 'NO_SPAN';
+        const btns = [...span.parentElement.querySelectorAll('button')];
+        if (btns.length < 2) return 'NO_BTN';
+        btns[${JSON.stringify(which)} === 'prev' ? 0 : btns.length - 1].click();
+        return 'ok';
+      })()`);
+      const calEnabled = () => cdp.eval(`(() => {
+        const grids = [...document.querySelectorAll('div.grid.grid-cols-7')];
+        const last = grids[grids.length - 1];
+        if (!last) return -1;
+        return [...last.querySelectorAll('button')].filter(b => !b.disabled).length;
+      })()`);
+      const nSel = () => cdp.eval(`(() => {
+        const m = document.body.innerText.match(/确定（(\\d+)天）/);
+        return m ? Number(m[1]) : -1;
+      })()`);
+
+      const curLabel = `${nowD.getFullYear()}年${nowD.getMonth() + 1}月`;
+      const nextRef = new Date(nowD.getFullYear(), nowD.getMonth() + 1, 1);
+      const nextLabel = `${nextRef.getFullYear()}年${nextRef.getMonth() + 1}月`;
+      const prevLabel = `${prevRef.getFullYear()}年${prevRef.getMonth() + 1}月`;
+
+      const startLabel = await calLabel();
+      check('日历默认停在当月', startLabel === curLabel,
+        startLabel === curLabel ? `当前 ${curLabel}` : `${startLabel} ≠ ${curLabel}`);
+      // ← 这一条在 12 月跑就是反向验证：没修之前是「2026年13月」
+      const nextClick = await calArrow('next');
+      await sleep(300);
+      const afterNext = await calLabel();
+      check('点「>」进下个月（跨年时年份要进位、月份 1..12）', nextClick === 'ok' && afterNext === nextLabel,
+        afterNext === nextLabel ? `进到 ${nextLabel}` : `${nextClick} / ${afterNext} ≠ ${nextLabel}`);
+      await calArrow('prev');
+      await sleep(250);
+      check('点「<」能回到当月', (await calLabel()) === curLabel, await calLabel());
+
       const all = await cdp.eval(CLICK_TEXT('全选当月'));
       check('「全选当月」点得动', all === 'ok', all);
       let multiShown = false;
@@ -996,12 +1062,25 @@ print("seeded", db)
         await waitFor(cdp, `/确定（\\d+天）/.test(document.body.innerText)`, 5000, '多选确认按钮');
         multiShown = true;
       } catch { /* 记失败 */ }
-      const nDays = await cdp.eval(`(() => {
-        const m = document.body.innerText.match(/确定（(\\d+)天）/);
-        return m ? Number(m[1]) : -1;
-      })()`);
-      // 数据是分布在本月的 3 天 + 默认今天，所以「全选当月」至少要选中 3 天
-      check('「全选当月」选中了有数据的那些天（≥ 3 天）', multiShown && nDays >= 3, nDays);
+      const nDays = await nSel();
+      // 夹具把数据钉在当月的 seedThisMonth 天（含今天），所以选中天数必须正好等于它
+      check('「全选当月」选中的天数 == 当月有数据的天数', multiShown && nDays === seedThisMonth.length,
+        `${nDays} vs ${seedThisMonth.length}`);
+
+      await cdp.eval(CLICK_TEXT('清除'));
+      await sleep(200);
+      // 翻到上个月：格子必须真的对应上月日期（跨年时也不能变灰）
+      await calArrow('prev');
+      await sleep(300);
+      check('点「<」进上个月（跨年时年份要退位）', (await calLabel()) === prevLabel, await calLabel());
+      const prevEnabled = await calEnabled();
+      check('上个月里「有数据的日子」是可点的', prevEnabled === seedPrevMonth.length,
+        `${prevEnabled} vs ${seedPrevMonth.length}`);
+      await cdp.eval(CLICK_TEXT('全选当月'));
+      await sleep(300);
+      const nPrev = await nSel();
+      check('翻月后「全选当月」选中的就是上个月的那几天', nPrev === seedPrevMonth.length,
+        `${nPrev} vs ${seedPrevMonth.length}`);
 
       const applied = await cdp.eval(CLICK_TEXT('确定（'));
       check('「确定」点得动', applied === 'ok', applied);

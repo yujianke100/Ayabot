@@ -7990,9 +7990,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
                                    @click="showCalendar = !showCalendar">
                             <div v-if="showCalendar" @click.stop class="absolute top-full left-0 mt-1 bg-white border rounded-xl shadow-lg z-50 p-3 w-[320px]">
                                 <div class="flex justify-between items-center mb-2">
-                                    <button @click="calMonth--" type="button" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&lt;</button>
+                                    <button @click="calStepMonth(-1)" type="button" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&lt;</button>
                                     <span class="text-sm font-bold">{{ calYear }}年{{ calMonth+1 }}月</span>
-                                    <button @click="calMonth++" type="button" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&gt;</button>
+                                    <button @click="calStepMonth(1)" type="button" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&gt;</button>
                                 </div>
                                 <div class="flex gap-1 mb-2">
                                     <button @click="selectAllDatesInRange" type="button" class="text-[10px] px-2 py-1 bg-blue-50 text-blue-600 rounded hover:bg-blue-100">全选当月</button>
@@ -9149,9 +9149,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
                     <span class="text-xs text-gray-400">{{ dmDates.length }} 天有数据，点击日期可多选</span>
                     <div v-if="dmShowCal" @click.stop class="absolute top-full left-0 mt-1 bg-white border rounded-xl shadow-lg z-50 p-3 w-[300px]">
                         <div class="flex justify-between items-center mb-2">
-                            <button @click="dmCalMonth--" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&lt;</button>
+                            <button @click="dmStepMonth(-1)" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&lt;</button>
                             <span class="text-sm font-bold">{{ dmCalYear }}年{{ dmCalMonth+1 }}月</span>
-                            <button @click="dmCalMonth++" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&gt;</button>
+                            <button @click="dmStepMonth(1)" class="px-2 py-1 hover:bg-gray-100 rounded text-sm">&gt;</button>
                         </div>
                         <div class="grid grid-cols-7 gap-1 text-center text-xs mb-1">
                             <div class="text-gray-400 font-medium">日</div><div class="text-gray-400 font-medium">一</div><div class="text-gray-400 font-medium">二</div><div class="text-gray-400 font-medium">三</div><div class="text-gray-400 font-medium">四</div><div class="text-gray-400 font-medium">五</div><div class="text-gray-400 font-medium">六</div>
@@ -10940,6 +10940,20 @@ createApp({
             }
             eSelectedDates.value = arr;
         }
+        // 月份加减必须归一到 0..11 并同步年份。
+        // 原来模板里直接写 `calMonth--` / `calMonth++`：
+        //   - 12 月点「>」→ calMonth=12 → 标题「2026年13月」，
+        //     `new Date(2026, 12, 1)` 其实是 2027-01，但 ymd 拼成 2026-13-xx，
+        //     跟任何真实日期都对不上 → 整个月 0 天可选，翻页等于死路；
+        //   - 1 月点「<」→ calMonth=-1 → 标题「2026年0月」，ymd 变 2026-00-xx。
+        //     也就是「12 月想看 1 月」「1 月想看 12 月」这两条路彻底走不通。
+        function stepMonth(yearRef, monthRef, delta) {
+            const d = new Date(yearRef.value, monthRef.value + delta, 1);
+            yearRef.value = d.getFullYear();
+            monthRef.value = d.getMonth();
+        }
+        function calStepMonth(delta) { stepMonth(calYear, calMonth, delta); }
+        function dmStepMonth(delta) { stepMonth(dmCalYear, dmCalMonth, delta); }
         function selectAllDatesInRange() {
             const arr = eSelectedDates.value.slice();
             calDays.value.forEach(day => {
@@ -12955,6 +12969,7 @@ createApp({
                 eUid, eName, eDate, eType, ePerCol, eColWidth, exportList, exportDates, exportCols, errExport, loadingExport,
                 loadExport, gotoExport, loadUserDates, onUidInput, onModeChange,
                 toggleDate, selectAllDatesInRange, clearSelectedDates, applyMultiDateExport,
+                calStepMonth, dmStepMonth,
                 pickDate, captureExport, eModeAll, eSelectedDates, eSelectedSet,
                 // eDateLabel 漏了：模板里 `:value="eDateLabel"`，不返回就是 undefined，
                 // 导出页的日期框永远是空的（选了哪天也看不见）。
