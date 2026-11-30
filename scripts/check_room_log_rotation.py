@@ -75,13 +75,37 @@ def main() -> int:
         ok("空文件返回 True", pm.truncate_log_file(empty) is True)
         ok("不存在的文件返回 True", pm.truncate_log_file(tmp / "nope.log") is True)
 
-        print("[5] 父进程必须关闭 stdout 句柄（否则泄漏 + 删房间失败）")
-        i_close = src.find("log_fp.close()")
-        i_popen = src.find("stdout=log_fp")
-        i_pid = src.find('_pidfile(room_id).write_text(str(proc.pid)')
-        ok("log_fp.close() 存在", i_close > 0)
-        ok("在 Popen 之后关闭", i_close > i_popen, f"popen={i_popen} close={i_close}")
-        ok("在记录 PID 之前关闭", i_close < i_pid, f"close={i_close} pid={i_pid}")
+        print("[5] 父子进程的句柄顺序：Popen → 关句柄 → 记 PID")
+        # **按 AST 取行号，不做字面量匹配**：这一行后来从
+        # `_pidfile(room_id).write_text(str(proc.pid))` 换成了
+        # `_atomic_write_state(_pidfile(room_id), str(proc.pid))`（原子写），
+        # 旧的 `src.find(...)` 直接返回 -1，`i_close < -1` 恒假 → 假红。
+        # 同类（字面量断言随重构假红）在本仓库已经踩过四次。
+        import ast as _ast
+        _tree = _ast.parse(src)
+        line_of: dict[str, int] = {}
+        for node in _ast.walk(_tree):
+            if isinstance(node, _ast.Call):
+                whole = _ast.get_source_segment(src, node) or ""
+                first = (_ast.get_source_segment(src, node.args[0])
+                         if node.args else "")
+                # `log_fp.close()` 没有参数，所以不能写成 `and node.args`
+                if whole.startswith("log_fp.close("):
+                    line_of.setdefault("close", node.lineno)
+                if "_pidfile(room_id)" in first and "proc.pid" in whole:
+                    line_of.setdefault("pid", node.lineno)
+            if isinstance(node, _ast.keyword) and node.arg == "stdout":
+                seg = _ast.get_source_segment(src, node) or ""
+                if "log_fp" in seg:
+                    line_of.setdefault("popen", node.lineno)
+        ok("找得到 log_fp.close()", "close" in line_of, line_of)
+        ok("找得到记录 PID 那一步", "pid" in line_of, line_of)
+        ok("找得到 stdout=log_fp", "popen" in line_of, line_of)
+        if {"close", "pid", "popen"} <= set(line_of):
+            ok("在 Popen 之后关闭",
+               line_of["close"] > line_of["popen"], line_of)
+            ok("在记录 PID 之前关闭（否则删房间撞 WinError 32）",
+               line_of["close"] < line_of["pid"], line_of)
 
         print("[6] 常量")
         ok("字节上限存在且合理（1MB – 64MB）",

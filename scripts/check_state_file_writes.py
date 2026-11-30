@@ -86,6 +86,12 @@ def main() -> int:
     # ── 行为：reset_admin ──────────────────────────────────────
     from app import reset_admin as ra
 
+    # 真实房间目录里「本来就有」的 bot.pid 先记下来：不能把它算成这次跑出来的
+    # （一次被 kill 掉的批量检查可能留下残骸，那会让这条断言永久假红）。
+    _real_rooms = ROOT / "rooms"
+    _baseline_pids = (sorted(p.as_posix() for p in _real_rooms.glob("*/bot.pid"))
+                      if _real_rooms.exists() else [])
+
     tmp = Path(tempfile.mkdtemp(prefix="state_"))
     users_file = tmp / "data" / "users.json"
     users_file.parent.mkdir(parents=True, exist_ok=True)
@@ -226,8 +232,11 @@ def main() -> int:
 
     ra._find_users_file = _real_find  # type: ignore[assignment]
     pm._rooms_base_dir = _real_base  # type: ignore[assignment]
-    left = list((ROOT / "rooms").glob("*/bot.pid")) if (ROOT / "rooms").exists() else []
-    ok("没有往真实房间目录写 bot.pid", not left, [p.as_posix() for p in left][:2])
+    now_pids = (sorted(p.as_posix() for p in _real_rooms.glob("*/bot.pid"))
+                if _real_rooms.exists() else [])
+    new_pids = [x for x in now_pids if x not in _baseline_pids]
+    ok("没有往真实房间目录写 bot.pid", not new_pids,
+       new_pids[:2] or f"（基线 {len(_baseline_pids)} 个，无新增）")
     shutil.rmtree(tmp, ignore_errors=True)
 
     print()
