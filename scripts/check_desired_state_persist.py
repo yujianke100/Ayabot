@@ -196,6 +196,52 @@ def main() -> int:
     finally:
         srv.atomic_write_text = real_write  # type: ignore[assignment]
 
+
+    # ── [7] 心跳推断：凭证失效在等扫码的房间，重启后必须还在 ═══════
+    print("[7] 首次运行/升级时按心跳推断期望状态")
+    import json as _json
+    from app.config import DEFAULT_ROOMS_DIR
+
+    hb_root = tmp / DEFAULT_ROOMS_DIR
+    cases = {
+        "6000001": ("running", True),
+        "6000002": ("waiting_login", True),   # ← 凭证过期在等扫码：用户是想要它跑的
+        "6000003": ("stopped", False),
+        "6000004": (None, False),             # 心跳里没有 phase
+    }
+    for rid, (phase, _want) in cases.items():
+        d = hb_root / rid / "data"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "config.yaml").write_text(
+            (ROOT / "config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+        payload = {"ts": int(time.time()), "pid": 1}
+        if phase is not None:
+            payload["phase"] = phase
+        (d / "bot_status.json").write_text(_json.dumps(payload), encoding="utf-8")
+    # 自定义 sqlite_path 的房间心跳不在 data/ 下，也要认。
+    # 注意 config.yaml 必须在 `rooms/<id>/config.yaml`（标准形状），
+    # 相对路径才按房间目录解析 —— 写到 data/ 下的话 sqlite_path 会被再拼一层。
+    room5 = hb_root / "6000005"
+    (room5 / "data").mkdir(parents=True, exist_ok=True)
+    cfg = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
+    cfg["storage"]["sqlite_path"] = "custom/bot.db"
+    cfg["auth"]["credential_store_path"] = "custom/credential.json"
+    cfg["room_display_id"] = 6000005
+    (room5 / "config.yaml").write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+    (room5 / "custom").mkdir(parents=True, exist_ok=True)
+    (room5 / "custom" / "bot_status.json").write_text(
+        _json.dumps({"ts": int(time.time()), "pid": 1, "phase": "waiting_login"}),
+        encoding="utf-8")
+
+    boot = srv._bootstrap_desired_from_heartbeats()
+    for rid, (phase, want) in cases.items():
+        ok(f"phase={phase} -> {'算期望运行' if want else '不算'}",
+           bool(boot.get(rid)) is want, f"{rid}: {boot.get(rid)}")
+    ok("自定义 sqlite_path 的房间也能按心跳认出来", boot.get("6000005") is True,
+       boot.get("6000005"))
+    ok("凭证失效在等扫码的房间不会被丢掉（否则重启后房间不启动）",
+       boot.get("6000002") is True, boot.get("6000002"))
+
     # ── [6] 恢复正常后不许残留误报 ─────────────────────────────
     print("[6] 恢复写能力后不许继续误报")
     code, body = post(f"/api/rooms/{ROOM}/start")

@@ -243,11 +243,27 @@ def _load_desired_states() -> dict[str, bool]:
     return {}
 
 
+#: 心跳里哪些 `phase` 表示「用户期望这个房间在跑」。
+#: `waiting_login` 是「机器人在跑、只是等扫码」（`AuthManager._write_waiting_heartbeat`），
+#: 不把它算进来，凭证过期的用户关掉软件再打开就再也起不来了。
+_DESIRED_PHASES = ("running", "waiting_login")
+
+
 def _bootstrap_desired_from_heartbeats() -> dict[str, bool]:
     """首次升级/首次运行：按心跳文件里的 phase 推断房间是否本来就该在跑。
 
-    只认 phase=running 的（用户之前确实开着）。停过的房间心跳里是 stopped，
-    不写进期望状态，避免升级后把用户主动停掉的房间拉起来。
+    只认 `phase in ("running", "waiting_login")` 的（用户之前确实开着）。
+    停过的房间心跳里是 stopped，不写进期望状态，避免升级后把用户主动停掉的房间拉起来。
+
+    **`waiting_login` 必须算「该跑」**：那是机器人正常在跑、只是凭证失效了在等扫码
+    （`AuthManager._write_waiting_heartbeat()` 写的）。以前只认 `running`，于是：
+
+        凭证过期 → 界面红条「请重新扫码」→ 用户先关掉软件去扫码/找密码
+        → 再打开 → desired 里没有这个房间 → **房间根本不启动**
+        → 用户看到的就是「机器人又自己关了」，而且这次连红条都没有
+
+    这条和「扫码后凭据不生效」叠在一起，正好是用户报的「打开时凭证失效」
+    与「机器人意外关闭」两件事连成一条链。
     """
     states: dict[str, bool] = {}
     try:
@@ -265,7 +281,7 @@ def _bootstrap_desired_from_heartbeats() -> dict[str, bool]:
                 data = json.loads(hb.read_text(encoding="utf-8"))
             except Exception:  # noqa: BLE001
                 continue
-            if isinstance(data, dict) and data.get("phase") == "running":
+            if isinstance(data, dict) and data.get("phase") in _DESIRED_PHASES:
                 states[d.name] = True
     except Exception as exc:  # noqa: BLE001
         logger.debug("bootstrap desired states failed: %s", exc)
