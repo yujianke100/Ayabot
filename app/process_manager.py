@@ -269,6 +269,32 @@ def _use_inprocess() -> bool:
 # ── 同进程 Bot 运行（冻结模式） ──────────────────────────────
 
 
+def _atomic_write_state(path: Path, text: str) -> None:
+    """状态文件原子写（`bot.pid` / `bot_error.json`）。
+
+    **必须是原子的**：这些文件决定「房间是不是在跑」「它为什么退出」。
+    直接 `write_text` 在写到一半被打断（断电、被杀软锁、磁盘满）会留下空文件：
+
+      - `bot.pid` 截空 → `_read_pid()` 返回 None → 界面显示「已停止」
+        （而 Bot 正在收礼物）→ 自动恢复再起一个 → 同一房间两个 Bot
+      - `bot_error.json` 截空 → 「启动失败」的原因消失，只剩一句
+        「请查看该房间的日志」
+
+    `atomic_write_text` 在 Windows 上会因「有人正在读目标」抛 WinError 5/32，
+    所以这里退回就地写（只有几十字节，读侧解析失败时按空值处理）。
+    """
+    try:
+        from .config import atomic_write_text  # noqa: PLC0415
+        atomic_write_text(path, text)
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("atomic write %s failed (%s)，退回就地写", path.name, exc)
+    try:
+        path.write_text(text, encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("write %s failed: %s", path.name, exc)
+
+
 def _write_bot_error(data_dir: Path, exc: BaseException) -> None:
     """把 Bot 崩溃的「为什么」写进 data_dir/bot_error.json，留给守护进程展示。
 
@@ -282,9 +308,9 @@ def _write_bot_error(data_dir: Path, exc: BaseException) -> None:
         tail = " / ".join(ln.strip() for ln in tb.strip().splitlines()[-3:])
         detail = f"{type(exc).__name__}: {exc} | {tail}"[:280]
         data_dir.mkdir(parents=True, exist_ok=True)
-        (data_dir / "bot_error.json").write_text(
-            json.dumps({"ts": int(time.time()), "reason": detail}, ensure_ascii=False),
-            encoding="utf-8")
+        _atomic_write_state(
+            data_dir / "bot_error.json",
+            json.dumps({"ts": int(time.time()), "reason": detail}, ensure_ascii=False))
     except Exception as exc2:  # noqa: BLE001
         logger.debug("write bot_error failed: %s", exc2)
 
@@ -297,9 +323,9 @@ def _write_bot_error_reason(data_dir: Path, reason: str) -> None:
     """
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
-        (data_dir / "bot_error.json").write_text(
-            json.dumps({"ts": int(time.time()), "reason": reason[:400]}, ensure_ascii=False),
-            encoding="utf-8")
+        _atomic_write_state(
+            data_dir / "bot_error.json",
+            json.dumps({"ts": int(time.time()), "reason": reason[:400]}, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001
         logger.debug("write bot_error reason failed: %s", exc)
 
@@ -583,7 +609,7 @@ def start_room(room_id: str) -> bool:
         log_fp.close()
     except Exception as exc:  # noqa: BLE001
         logger.debug("close log handle failed: %s", exc)
-    _pidfile(room_id).write_text(str(proc.pid), encoding="utf-8")
+    _atomic_write_state(_pidfile(room_id), str(proc.pid))
     _procs[room_id] = proc
 
     # **Popen 成功 ≠ 启动成功**。配置写错、依赖缺失、端口冲突这些都会让子进程在

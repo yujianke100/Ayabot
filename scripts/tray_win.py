@@ -797,7 +797,11 @@ def _save_running_rooms() -> None:
         # 冻结模式用 _inproc_bots，否则用 _procs
         running = _inproc_bots if getattr(sys, "frozen", False) else _procs
         room_ids = sorted(running.keys())
-        _RUNNING_ROOMS_FILE.write_text(json.dumps(room_ids, ensure_ascii=False), encoding="utf-8")
+        # 原子写：这个文件是「上次退出时哪些房间在跑」的唯一线索，
+        # 被截断成半截 JSON 会让 `_load_desired_states()` 的迁移来源变成一个解析
+        # 失败的空列表 —— 用户升级后第一次打开软件，房间全都是停的。
+        from app.config import atomic_write_text
+        atomic_write_text(_RUNNING_ROOMS_FILE, json.dumps(room_ids, ensure_ascii=False))
         logger.info("saved %d running rooms: %s", len(room_ids), room_ids)
     except Exception as exc:
         logger.warning("save running rooms failed: %s", exc)
