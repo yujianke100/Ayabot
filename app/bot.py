@@ -1623,6 +1623,12 @@ class LiveRobot:
                 # 被锁/磁盘忙：等一小会儿重试（导入侧已改成小批提交，正常 <100ms 就放锁）。
                 # 这里用的是 time.sleep，会挡住事件循环 —— 所以只重试 3 次、总共最多 0.3s，
                 # 宁可少等也不能把弹幕循环卡住。
+                #
+                # **重试前必须先回滚**：失败的那条语句可能已经把「明细」插进了
+                # 未提交的事务里，不回滚就重试会再插一行（实时链路 dedupe_key 为空，
+                # 撞不到唯一索引）→ 统计比实际多一件。存储层自己也有 SAVEPOINT
+                # 兜底，这里是第二道（覆盖别的写入路径）。
+                _rollback_store_tx(self, kind)
                 if attempt == 2:
                     self._dropped_stats += 1
                     self._last_stat_fail_ts = time.time()
@@ -1631,11 +1637,13 @@ class LiveRobot:
                     return False
                 time.sleep(0.1 * (attempt + 1))
             except Exception as exc:  # noqa: BLE001
+                _rollback_store_tx(self, kind)
                 self._dropped_stats += 1
                 self._last_stat_fail_ts = time.time()
                 self.logger.error("%s 写入失败：%s | %s", kind, exc, label, exc_info=True)
                 return False
         return False
+
 
     def _warn_gift_without_uid(self, uname: str, gift_name: str) -> None:
         """礼物事件缺少 uid：**这就是「统计全是 0」最可能的原因**，要上报。
@@ -2855,6 +2863,33 @@ def _base_event_type(name: str) -> str:
     所以事件名可能带一串版本后缀。凡是按名字比对的地方都要用这个口径。
     """
     return str(name or "").split(":", 1)[0]
+
+
+def _rollback_store_tx(owner: Any, kind: str) -> None:
+    """写统计失败后把未提交事务回滚掉（`_record_stat` 的第二道防线）。
+
+    不回滚的后果（实测复现）：`record_gift_event` 在「更新月度聚合」那一步
+    失败时，前面那条礼物明细已经在事务里了；调用方捕获异常继续跑，
+    **下一次任何成功的写入都会把它一起提交** → 明细比聚合多，而且此后
+    「统计比实际少/多」都查不出原因。另一半危害是重试：明细还挂在事务里，
+    重试会**再插一行**（实时链路 dedupe_key 为空，撞不到唯一索引）。
+
+    写成模块级函数而不是方法：`_record_stat` 在自检里是以未绑定方式
+    对 stub 对象调用的（`LiveRobot._record_stat(stub, ...)`），
+    实例上不一定有这个方法。`owner` 上没有 store 时就静默跳过。
+    """
+    logger = getattr(owner, "logger", None)
+    try:
+        store = getattr(owner, "store", None)
+        conn = getattr(store, "_conn", None)
+        if conn is not None and conn.in_transaction:
+            conn.rollback()
+            if logger is not None:
+                logger.warning(
+                    "%s 写入失败后回滚了未提交事务（避免明细/聚合半落库）", kind)
+    except Exception as exc:  # noqa: BLE001
+        if logger is not None:
+            logger.debug("rollback after failed %s write: %s", kind, exc)
 
 
 def _looks_like_gift_event(name: str) -> bool:

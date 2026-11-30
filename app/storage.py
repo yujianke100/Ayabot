@@ -378,7 +378,65 @@ class StatsStore:
 
         只有 `STATS_EVENT_TYPE`（SEND_GIFT）才更新月度聚合：老库里可能残留
         连击汇总行（COMBO_SEND），它们是重复副本，不能让它们再进聚合。
+
+        **明细与聚合必须同生共死**（SAVEPOINT 包住）。
+        这里曾经是裸的三条语句 + 末尾 commit，中间任何一步失败都会留下
+        「明细已插入、聚合没更新」的**未提交事务**，而调用方
+        `LiveRobot._record_stat` 捕获异常后并不 rollback —— 下一次任何成功的写入
+        都会把它一起提交掉。实测复现：
+
+            record_gift_event(...)  # 聚合那一步抛 IntegrityError
+            # → 明细 1 行留在事务里
+            record_gift_event(...)  # 下一条正常写入
+            # → 明细 = 3，聚合 = 2，差 1，且**永久偏**
+
+        真实库里就是这个形状（`1946287911` 明细 86 条 / 聚合 49 条、
+        `1992696442` 明细 20 / 聚合 7），所以这不是理论问题。
+        另一半危害是重试：`_record_stat` 失败后会重试，若上一条 INSERT 还挂在
+        同一个事务里，重试会**再插一行**（实时链路 dedupe_key 为空，撞不到唯一索引）
+        → 统计比实际多一件。
         """
+        # **只有实时链路（commit=True）才用 SAVEPOINT**。
+        #
+        # 批量导入走 `commit=False`（每 2000 条由调用方提交一次），它的原子性
+        # 单位是**批次**而不是单条：`_import_xml_blocking` 里没有任何 try/except，
+        # 出错就整段抛出、外层回滚整批，不会留下「明细有、聚合没有」。
+        #
+        # 为什么不给批量也套 SAVEPOINT：实测 6 万条的导入，每条多两条
+        # `SAVEPOINT`/`RELEASE` 语句，总耗时 1.8s → 4.1s，而且实时链路
+        # 抢写锁的最长等待从 94~162ms 涨到 1190~2503ms ——
+        # `check_xml_import` 的「单次写锁等待 < 1.5s」当场变红。
+        # 为了一个批次级别的性质付这个代价不值得。
+        if not commit:
+            return self._record_gift_event_stmt(event, dedupe_key, source)
+
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN")
+            started_here = True
+        else:
+            started_here = False
+        self._conn.execute("SAVEPOINT rec_gift")
+        try:
+            inserted = self._record_gift_event_stmt(event, dedupe_key, source)
+        except BaseException:
+            # 只回滚这一条礼物，不影响外层已写入的行
+            try:
+                self._conn.execute("ROLLBACK TO rec_gift")
+                self._conn.execute("RELEASE rec_gift")
+                # 事务是我们自己开的，就必须自己结掉 —— 否则这条空事务会一直挂着
+                # 占写锁，直到下一次别的写入顺手把它提交（那正是半落库的入口）。
+                if started_here:
+                    self._conn.rollback()
+            except Exception as exc2:  # noqa: BLE001
+                logger.warning("回滚单条礼物失败（连接可能已坏）：%s", exc2)
+            raise
+        self._conn.execute("RELEASE rec_gift")
+        self._conn.commit()
+        return inserted
+
+    def _record_gift_event_stmt(self, event: GiftEvent, dedupe_key: str,
+                                source: str) -> bool:
+        """`record_gift_event` 的本体：**不提交、不回滚**，由外层 SAVEPOINT 兜住。"""
         counts_in_stats = event.event_type == self.STATS_EVENT_TYPE
         cur = self._conn.execute(
             """
@@ -410,8 +468,6 @@ class StatsStore:
         )
         if cur.rowcount == 0:
             # 命中 dedupe_key 唯一索引：重复导入，统计不动
-            if commit:
-                self._conn.commit()
             return False
 
         if event.is_blind_box and counts_in_stats:
@@ -466,12 +522,9 @@ class StatsStore:
                 ),
             )
 
-        if commit:
-            self._conn.commit()
         return True
 
     # 「本月盲盒」这几个读接口**一律按明细现算**，不读 monthly_blindbox_stats。
-    #
     # 聚合表是增量累加的：只要历史上任何一次「写了明细没写聚合」（旧版本、
     # 修数据的脚本、中断、手工改库），聚合就永久偏小，而用户在弹幕里问
     # 「#盲盒统计」看到的就是那个偏小的数。实测真实库确实这样：
