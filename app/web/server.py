@@ -1969,7 +1969,10 @@ def _api_user_dates_blocking(uid: int):
             """
             SELECT DISTINCT ayabot_date(ts) AS d
             FROM gift_events
-            WHERE uid = ?
+            -- 只认 SEND_GIFT：老库里的 COMBO_SEND 是连击汇总的**重复副本**
+            -- （和排行/导出/`#盲盒统计` 同一个口径）。不过滤的话，日历上会
+            -- 出现「点进去只有 0 元连击行」的日期。
+            WHERE uid = ? AND event_type = 'SEND_GIFT'
             ORDER BY d DESC
             LIMIT 60
             """,
@@ -5346,7 +5349,8 @@ def _api_room_user_dates_blocking(room_id: str, uid: int = 0):
         conn = _connect(db_path)
         cur = conn.cursor()
         cur.execute(
-            "SELECT DISTINCT ayabot_date(ts) FROM gift_events WHERE uid = ? ORDER BY ayabot_date(ts)",
+            "SELECT DISTINCT ayabot_date(ts) FROM gift_events WHERE uid = ? "
+            "AND event_type = 'SEND_GIFT' ORDER BY ayabot_date(ts)",
             (uid,),
         )
         dates = [r[0] for r in cur.fetchall()]
@@ -5377,7 +5381,8 @@ def _all_dates_blocking(db_path: Path) -> list[str]:
     try:
         cur = conn.cursor()
         cur.execute(
-            "SELECT DISTINCT ayabot_date(ts) FROM gift_events ORDER BY ayabot_date(ts)"
+            "SELECT DISTINCT ayabot_date(ts) FROM gift_events "
+            "WHERE event_type = 'SEND_GIFT' ORDER BY ayabot_date(ts)"
         )
         return [r[0] for r in cur.fetchall() if r[0]]
     finally:
@@ -6587,6 +6592,7 @@ def _external_user_stats_blocking(db_path: Path, uid, period) -> dict:
                        0
                    ) as guard_level
             FROM gift_events WHERE uid = ? AND raw_json IS NOT NULL AND raw_json != ''
+              AND event_type = 'SEND_GIFT'
             ORDER BY
                 CASE
                     WHEN CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END IS NOT NULL AND CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.sender_uinfo.guard.level') END > 0 THEN 0

@@ -1029,8 +1029,33 @@ def main() -> None:
             ),
             daemon=True,
         ).start()
-        # 主线程停在这里，让 uvicorn 线程和房间机器人继续跑
-        _stop_event.wait()
+    else:
+        # **`icon.run()` 正常返回** = 托盘消息循环结束了。用户点「退出」那条路径
+        # 是 `on_exit` → `os._exit(0)`，根本走不到这里；所以能走到这里说明
+        # 图标是**因为别的原因**没的（pystray 的消息循环在部分后端 / 会话事件 /
+        # 资源管理器重启下会返回）。
+        #
+        # 以前这里什么也没有，于是 `main()` 直接返回 → 进程退出 →
+        # 后台 uvicorn（daemon 线程）和**所有房间的机器人**一起消失，
+        # 日志里一个字都没有。用户看到的就是「软件用着用着没了」，
+        # 重新双击 exe 又一切正常 —— 和「机器人意外关闭」是同一个观感。
+        logger.warning(
+            "托盘消息循环已结束（图标可能已经找不到了），后台继续运行；"
+            "要退出软件请结束 Ayabot 进程。WebUI 仍在 http://127.0.0.1:%s/", _port)
+        threading.Thread(
+            target=_show_message,
+            args=(
+                "Ayabot 仍在后台运行",
+                f"托盘图标已消失（后台服务正常，房间机器人照常工作）。\n\n"
+                f"请在浏览器打开：http://127.0.0.1:{_port}/\n\n"
+                "要退出软件，请在任务管理器结束 Ayabot 进程，或重启电脑。",
+            ),
+            daemon=True,
+        ).start()
+
+    # 无论托盘在不在，主线程都停在这里，让 uvicorn 线程和房间机器人继续跑。
+    # （两个分支都要走到这一行 —— `main()` 返回就是进程退出。）
+    _stop_event.wait()
 
 
 def _delayed_open_browser() -> None:
