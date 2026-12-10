@@ -72,9 +72,17 @@ def s1_structural() -> None:
     ok("替换失败时退回就地写", "path.write_text(body" in bot_src)
     ok("atomic_write_text 的 tmp 名带 pid",
        "tmp{_os.getpid()}" in cfg_src or "getpid()" in cfg_src)
+    # `_os.replace` 现在在 `_atomic_write_body()` 里（4 空格缩进）。不要按缩进定位：
+    # 上一版写死了 `try:\n            _os.replace` 的 12 空格，函数一拆就假红。
+    import re as _re  # noqa: PLC0415
+
+    m = _re.search(r"_os\.replace\(tmp, p\)(.*?)\n#:", cfg_src, _re.S)
+    tail = m.group(1) if m else ""
     ok("atomic_write_text 不做长退避（最多一次 10ms 的第二次机会）",
-       "0.01" in cfg_src.split("try:\n            _os.replace(tmp, p)")[1][:600]
-       if "try:\n            _os.replace(tmp, p)" in cfg_src else False)
+       "_time.sleep(0.01)" in tail
+       and not _re.search(r"sleep\((0\.0[2-9]|0\.[1-9]|[1-9])", tail)
+       and "for " not in tail,
+       f"tail={tail.strip()[:120]!r}")
     ok("失败的连续次数进心跳",
        '"heartbeat_write_fail_streak"' in bot_src)
     ok("最近一次失败的时刻进心跳",

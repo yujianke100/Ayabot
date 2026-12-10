@@ -12,6 +12,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import copy
 import datetime
 import hashlib
 import ipaddress
@@ -24,6 +25,7 @@ import secrets
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -642,6 +644,18 @@ def _migrate_old_users(old_file: Path, users: dict) -> dict:
 _USERS_CORRUPT = False
 
 
+class _UsersSnapshot(dict):
+    """`_load_users()` 的返回值。记住「读到的是什么」，让 `_save_users` 能做三方合并。
+
+    **为什么需要**：所有调用方都是「读 → 改一两个键 → 写」的形态。如果两次
+    这样的操作并发（冻结 exe 里托盘线程重置管理员密码 + WebUI 循环线程保存用户），
+    后写的那次会把先写的那次**整份覆盖掉** —— 用户看到「改密码没生效」或
+    「刚建的账号没了」。实测 8 线程各加一个用户，最后只剩 1 个。
+    """
+
+    snapshot: dict | None = None
+
+
 def _load_users() -> dict:
     """加载用户配置. 返回 {username: {password_hash, role, allowed_rooms}}
 
@@ -657,7 +671,7 @@ def _load_users() -> dict:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return data
+                return _with_snapshot(data)
             raise ValueError(f"users.json 顶层不是对象（{type(data).__name__}）")
         except Exception as exc:
             _USERS_CORRUPT = True
@@ -674,13 +688,54 @@ def _load_users() -> dict:
     # Migrate old auth/users.json if present
     old_p = _base() / "auth" / "users.json"
     if old_p.exists():
-        return _migrate_old_users(old_p, {})
-    return {}
+        return _with_snapshot(_migrate_old_users(old_p, {}))
+    return _with_snapshot({})
+
+
+#: users.json 的读-改-写必须串行。RLock：`_save_users` 内部可能再走一次 `_load_users`。
+_USERS_LOCK = threading.RLock()
+
+
+def _with_snapshot(data: dict) -> "_UsersSnapshot":
+    snap = _UsersSnapshot(data)
+    snap.snapshot = copy.deepcopy(dict(data))
+    return snap
+
+
+def _merge_users(base: dict, mine: dict, disk: dict) -> dict:
+    """三方合并：只把「我改过的键」应用到磁盘上的最新内容。
+
+    `base` = 我读到的快照，`mine` = 我改完想写的，`disk` = 现在磁盘上的。
+    别人在这期间改的其它账号不会被冲掉；我改的那个账号以我为准。
+    我删掉的账号（在 base 有、mine 没有）才真的删。
+    """
+    merged = dict(disk)
+    for name, info in mine.items():
+        if name not in base or base.get(name) != info:
+            merged[name] = info
+    for name in base:
+        if name not in mine:
+            merged.pop(name, None)
+    return merged
 
 
 def _save_users(users: dict) -> None:
+    with _USERS_LOCK:
+        _save_users_locked(users)
+
+
+def _save_users_locked(users: dict) -> None:
     p = _base() / _AUTH_CONFIG_PATH
     p.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = getattr(users, "snapshot", None)
+    if isinstance(snapshot, dict) and not _USERS_CORRUPT:
+        # 三方合并：调用方中间可能熬过了好几个 await，磁盘上的内容已经不是
+        # 他读到的那份了。直接整份覆盖 = 别人刚做的修改静默丢失。
+        # 磁盘读不出来（空表 = 损坏或刚被清空）时**不合并**：宁可整份写，
+        # 也不能因为「读不到」把调用方手里的其它账号当成「已删除」。
+        disk = _load_users()
+        if disk:
+            users = _merge_users(snapshot, dict(users), dict(disk))
     # Strip plain-text passwords for safety, keep only password_hash
     clean = {}
     for uname, info in users.items():

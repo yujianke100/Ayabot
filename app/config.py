@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import itertools
 import logging
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Any
 
 import yaml
@@ -920,6 +922,23 @@ def norm_path(value: Any) -> str:
         return str(value)
 
 
+#: 临时文件名的递增序号（配合 pid + 线程 id，保证每次调用唯一）。
+_TMP_SEQ = itertools.count()
+
+
+#: 每个目标文件一把锁：同一个文件的并发写必须串行，否则 A 的 `os.replace`
+#: 会把 B 正在写的临时文件搬走（内容变成 B 的、或者直接 FileNotFoundError）。
+#: 用**固定数量的锁池**而不是「按路径建字典」：字典方案要么无界增长，要么在
+#: 满了之后 `clear()` —— 而 `clear()` 会让两个线程各自拿到一把新锁去写同一个文件，
+#: 等于把要防的问题又放回来。池化之后不同文件偶尔共用一把锁，只是多排一次队。
+_ATOMIC_WRITE_LOCK_POOL = [threading.RLock() for _ in range(64)]
+
+
+def _atomic_write_lock(path: Path) -> threading.RLock:
+    key = norm_path(path)
+    return _ATOMIC_WRITE_LOCK_POOL[hash(key) % len(_ATOMIC_WRITE_LOCK_POOL)]
+
+
 def atomic_write_text(path: str | Path, text: str, backup: bool = False) -> None:
     """原子写文本文件：先写同目录临时文件，再 rename 覆盖。
 
@@ -937,35 +956,54 @@ def atomic_write_text(path: str | Path, text: str, backup: bool = False) -> None
 
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.tmp{_os.getpid()}")
+    # **临时名必须「每进程 + 每线程 + 每次调用」唯一**。
+    # 以前只有 pid：同一个进程里两个线程写同一个文件时会撞名 ——
+    #   A 写 tmp（内容 A） → B 写 tmp（内容 B，覆盖 A）
+    #   → A replace(tmp, p)：**p 里变成 B 的内容**（A 的保存被静默丢弃）
+    #   → B replace(tmp, p)：tmp 已经被 A 移走 → FileNotFoundError
+    # 实测 8 线程并发写 users.json：直接抛
+    #   `FileNotFoundError: ... .users.json.tmp28676 -> users.json`
+    # 冻结 exe 里托盘看门狗线程和 uvicorn 循环线程就是两个线程，
+    # 它们都会写 users.json / room_states.json。
+    tmp = p.with_name(
+        f".{p.name}.tmp{_os.getpid()}.{threading.get_ident()}.{next(_TMP_SEQ)}")
     try:
-        tmp.write_text(text, encoding="utf-8")
-        if backup and p.exists():
-            try:
-                Path(str(p) + ".bak").write_text(p.read_text(encoding="utf-8"),
-                                                 encoding="utf-8")
-            except OSError:
-                pass  # 备份失败不能挡住保存本身
-        # **`os.replace` 在 Windows 上会因为「有人正在读目标文件」而失败**。
-        # Python 的 `open()` 不带 `FILE_SHARE_DELETE`，所以另一个进程/线程只要
-        # 在这一瞬间读着目标（WebUI 每几秒轮询一次 `bot_status.json`），
-        # `os.replace` 就抛 `WinError 5/32`。实测 400 次并发读写里失败 57 次。
-        #
-        # 但**不能在这里退避重试**：持续争用下重试几乎都失败，实测把单次写入
-        # 从 0.3ms 拖到 55ms —— 这函数在事件循环里被心跳调用，55ms 的阻塞
-        # 比写失败本身有害得多。所以只给一次很短的第二次机会，
-        # 真正的容错交给调用方（心跳那边会退回就地写，见 `write_heartbeat`）。
-        try:
-            _os.replace(tmp, p)
-        except OSError:
-            _time.sleep(0.01)
-            _os.replace(tmp, p)
+        # 同一个目标文件的多线程写入串行化：不是为了让「最后写的人赢」，
+        # 而是防止 A 的 replace 把 B 正在写的 tmp 搬走。
+        with _atomic_write_lock(p):
+            _atomic_write_body(p, tmp, text, backup, _os, _time)
     finally:
         try:
             if tmp.exists():
                 tmp.unlink()
         except OSError:
             pass
+
+
+def _atomic_write_body(p: Path, tmp: Path, text: str, backup: bool,
+                       _os, _time) -> None:
+    """`atomic_write_text` 的实际写入步骤（已持有该目标文件的锁）。"""
+    tmp.write_text(text, encoding="utf-8")
+    if backup and p.exists():
+        try:
+            Path(str(p) + ".bak").write_text(p.read_text(encoding="utf-8"),
+                                            encoding="utf-8")
+        except OSError:
+            pass  # 备份失败不能挡住保存本身
+    # **`os.replace` 在 Windows 上会因为「有人正在读目标文件」而失败**。
+    # Python 的 `open()` 不带 `FILE_SHARE_DELETE`，所以另一个进程/线程只要
+    # 在这一瞬间读着目标（WebUI 每几秒轮询一次 `bot_status.json`），
+    # `os.replace` 就抛 `WinError 5/32`。实测 400 次并发读写里失败 57 次。
+    #
+    # 但**不能在这里退避重试**：持续争用下重试几乎都失败，实测把单次写入
+    # 从 0.3ms 拖到 55ms —— 这函数在事件循环里被心跳调用，55ms 的阻塞
+    # 比写失败本身有害得多。所以只给一次很短的第二次机会，
+    # 真正的容错交给调用方（心跳那边会退回就地写，见 `write_heartbeat`）。
+    try:
+        _os.replace(tmp, p)
+    except OSError:
+        _time.sleep(0.01)
+        _os.replace(tmp, p)
 
 
 #: 界面回传密钥时的掩码。前端拿到的是 `********`，原样 POST 回来表示「没改」。
