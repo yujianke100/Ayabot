@@ -245,6 +245,74 @@ def main() -> int:
        boot.get("6000002") is True, boot.get("6000002"))
 
     # ── [6] 恢复正常后不许残留误报 ─────────────────────────────
+    print("[8] 状态文件畸形时不许把期望状态永久毒化")
+    # `room_states.json` / `desired_states.json` 里若是列表/字符串/null（手改、
+    # 旧版本、写到半截被别的程序补全），旧实现会把它们原样返回并**再写回去**：
+    #   room_states.json = ["1946287911"] → desired_states.json 也变成列表
+    #   → 之后 desired.get(...) / states[room_id] = ... 抛 TypeError
+    #   → _mark_desired 抛异常，而它在 api_start_room 里是 **启动成功之后** 调的
+    #   → 机器人在跑、接口回 500「启动失败」，用户再点一次就多一个 Bot。
+    import tempfile as _tf
+    from app.web import server as _srv
+    _tmp = Path(_tf.mkdtemp(prefix="dss_"))
+    (_tmp / "data").mkdir(parents=True)
+    _old_base = _srv._ROOMS_BASE_DIR
+    _srv._ROOMS_BASE_DIR = str(_tmp)
+    _pm_iso.set_rooms_base_dir(str(_tmp))
+    try:
+        _p = _tmp / "data" / "desired_states.json"
+        for _bad in ("[]", '"x"', "null", "123"):
+            _p.write_text(_bad, encoding="utf-8")
+            _d = _srv._load_desired_states()
+            ok(f"desired_states.json={_bad} 时 load 必须返回 dict",
+               isinstance(_d, dict), type(_d).__name__)
+            # 兜底被拿掉时这里会抛 TypeError —— 必须报 FAIL 而不是让脚本崩掉，
+            # 否则「变红」看起来像个环境问题。
+            try:
+                _mk = _srv._mark_desired("999", True)
+                _err = ""
+            except Exception as _exc:  # noqa: BLE001
+                _mk, _err = None, f"{type(_exc).__name__}: {_exc}"
+            _disk = json.loads(_p.read_text(encoding="utf-8")) if _p.exists() else None
+            ok(f"desired_states.json={_bad} 时 _mark_desired 不抛且落盘成 dict",
+               _mk is True and isinstance(_disk, dict),
+               _err or f"{_mk} / {type(_disk).__name__}")
+
+        # legacy room_states.json 是列表：不许迁移成 desired_states.json
+        _p.unlink()
+        (_tmp / "data" / "room_states.json").write_text('["1946287911"]', encoding="utf-8")
+        _d = _srv._load_desired_states()
+        ok("legacy room_states 是列表时 desired 仍是 dict", isinstance(_d, dict), type(_d).__name__)
+        ok("legacy 是列表时不许写出 desired_states.json（否则永久毒化）", not _p.exists(),
+           _p.read_text(encoding="utf-8")[:60] if _p.exists() else "未写")
+        try:
+            _mk2 = _srv._mark_desired("999", True)
+            _e2 = ""
+        except Exception as _exc:  # noqa: BLE001
+            _mk2, _e2 = None, f"{type(_exc).__name__}: {_exc}"
+        _d2 = json.loads(_p.read_text(encoding="utf-8")) if _p.exists() else None
+        # `_mark_desired` 的「绝不抛」契约：落盘函数炸了也必须只是返回 False。
+        # 这不是纸面契约 —— 它在 `api_start_room` 里是 **start_room_async 成功之后**
+        # 调的，抛出去就变成「机器人在跑、接口回 500 启动失败」，用户再点一次就多一个 Bot。
+        _orig_save = _srv._save_desired_states
+        _srv._save_desired_states = lambda st: (_ for _ in ()).throw(OSError("磁盘满"))
+        try:
+            _r = _srv._mark_desired("999", True)
+            _e = ""
+        except Exception as _exc:  # noqa: BLE001
+            _r, _e = None, f"{type(_exc).__name__}: {_exc}"
+        finally:
+            _srv._save_desired_states = _orig_save
+        ok("落盘函数抛异常时 _mark_desired 只返回 False，不往外抛",
+           _r is False, _e or _r)
+
+        ok("legacy 是列表时 _mark_desired 仍可用",
+           _mk2 is True and isinstance(_d2, dict), _e2 or f"{_mk2} / {type(_d2).__name__}")
+    finally:
+        _srv._ROOMS_BASE_DIR = _old_base
+        _pm_iso.set_rooms_base_dir(_old_base)   # 两套 base dir 必须一起还原
+        shutil.rmtree(_tmp, ignore_errors=True)
+
     print("[6] 恢复写能力后不许继续误报")
     code, body = post(f"/api/rooms/{ROOM}/start")
     ok("persist_warning 回到空串", body.get("persist_warning") == "",

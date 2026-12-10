@@ -1008,6 +1008,55 @@ def main() -> int:
         undo_store._conn.close()
 
         # ── 35. 统计自检与修复 ──
+        print("[37] 写到一半失败：必须告诉用户已经写进去多少")
+        # 批次是每 2000 条提交一次的，所以中途失败很可能已经落了一批。
+        # 以前异常直接往外抛 → 端点回「写入失败：<异常>」，用户不知道进了多少；
+        # 再点一次导入看到「新增 0（全部重复）」，永远理不清。
+        # 用独立的小库，别污染前面几节的库
+        _pdb = tmp / "partial.db"
+        from app.storage import StatsStore as _SS
+        _orig_rec = _SS.record_gift_event
+        _cnt = {"n": 0}
+
+        def _boom(self, *a, **kw):
+            _cnt["n"] += 1
+            if _cnt["n"] == 4:
+                raise OSError("database is locked")
+            return _orig_rec(self, *a, **kw)
+
+        _xml = ('<?xml version="1.0" encoding="utf-8"?>\n<i>\n'
+                '  <metadata><record_start_time>2026-06-10T20:00:00+08:00</record_start_time></metadata>\n'
+                + "".join(f'  <gift ts="{10 + i * 0.5:.1f}" uid="{7000 + i}" '
+                          f'user="u{i}" giftname="辣条" giftcount="1"/>\n' for i in range(10))
+                + "</i>")
+        _SS.record_gift_event = _boom
+        _exc_text = ""
+        try:
+            _r = srv._import_xml_blocking(ROOM, str(_pdb), _xml.encode(), "partial.xml",
+                                          "xml:partial#1", {}, False, False)
+        except Exception as _exc:  # noqa: BLE001
+            # 兜底被拿掉时这里会真的抛出去 —— 必须报 FAIL，而不是让脚本崩掉
+            # （崩掉看起来像环境问题，而且看不到是哪一条断言红的）。
+            _r, _exc_text = {}, f"{type(_exc).__name__}: {_exc}"
+        finally:
+            _SS.record_gift_event = _orig_rec
+        _st = _r.get("stats") or {}
+        if _exc_text:
+            ok("_import_xml_blocking 不许把写库异常抛给调用方", False, _exc_text)
+        ok("写一半失败时 ok=False 且 partial=True",
+           _r.get("ok") is False and _r.get("partial") is True, _r.get("ok"))
+        ok("带出了已写入条数", _st.get("inserted") == 3, _st.get("inserted"))
+        ok("带出了进度 processed/total", _st.get("processed") == 4 and _st.get("total") == 10,
+           f"{_st.get('processed')}/{_st.get('total')}")
+        ok("错误文案说了「已经写入 N 条」和「不会重复」",
+           "已经写入 3 条" in (_r.get("error") or "")
+           and "不会重复" in (_r.get("error") or ""), (_r.get("error") or "")[:80])
+        import sqlite3 as _sq
+        _c = _sq.connect(str(_pdb))
+        _rows = _c.execute("SELECT COUNT(*) FROM gift_events").fetchone()[0]
+        _c.close()
+        ok("那 3 条确实落了库（不是只在响应里报个数）", _rows == 3, _rows)
+
         print("[35] 统计自检 / 修复")
         drift_db = str(room_dir / "data" / "drift.db")
         ds = StatsStore(drift_db)

@@ -163,6 +163,46 @@ def main() -> int:
             bad.append((method, p, code, text[:200]))
         print(f"  {code:3d}  {method:6s} {p[:70]:70s}{flag}")
 
+    # ── 新房间：目录在、config 在，但**还没有 bot.db** ──────────────
+    # 这是用户建完房间、还没开播时立刻打开详情页的真实状态：
+    # 前端会并发打 ranking / all_dates / export_all / guards / danmaku/dates。
+    # 这些 blocking 函数在「没有 gift_events 表」时是直接抛 OperationalError 的，
+    # 靠端点层的 `except Exception` 兜成空结果 —— 所以必须端到端验一遍，
+    # 万一谁把某个端点的兜底改了，用户看到的就是一屏报错。
+    print("\n新房间（目录在、还没有 bot.db）：")
+    # 上面的路由枚举里**包含 `/api/logout`**，跑完当前会话就没了。
+    # 不重新发一个，这一节会全部 401 —— 而 401 < 500，会被当成"通过"（实测假绿）。
+    srv._grant_session(TOKEN, "smoke", "admin", [])
+    fresh = "888001"
+    (tmp / "rooms" / fresh / "data").mkdir(parents=True, exist_ok=True)
+    (tmp / "rooms" / fresh / "config.yaml").write_text(
+        (ROOT / "config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    fresh_paths = [
+        f"/api/rooms/{fresh}/ranking",
+        f"/api/rooms/{fresh}/all_dates",
+        f"/api/rooms/{fresh}/export_all",
+        f"/api/rooms/{fresh}/guards",
+        f"/api/rooms/{fresh}/danmaku/dates",
+        f"/api/rooms/{fresh}/imports",
+        f"/api/rooms/{fresh}/stats_check",
+        f"/api/rooms/{fresh}/config",
+        f"/api/rooms/{fresh}/user_gifts?uid=1&date={today}",
+        f"/api/rooms/{fresh}/user_dates?uid=1",
+    ]
+    for pth in fresh_paths:
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}{pth}",
+                                     headers={"Cookie": f"session={TOKEN}"})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                code, text = r.status, r.read(300).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            code, text = exc.code, exc.read(300).decode("utf-8", "replace")
+        print(f"  {code}  {pth.split('?')[0]}   {text[:60]}")
+        # 必须是 200：401 说明会话/ACL 出问题，404 说明房间没被认出来 ——
+        # 两者都 < 500，只判「不是 5xx」会把它们放过去（实测就是全 401 还报 OK）。
+        if code != 200:
+            bad.append(("GET", pth, code, text))
+
     server.should_exit = True
     print("-" * 78)
     if bad:

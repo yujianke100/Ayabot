@@ -194,11 +194,30 @@ def _save_room_states() -> None:
 
 
 def _load_room_states() -> dict[str, bool]:
-    """读取之前保存的房间状态。"""
+    """读取之前保存的房间状态。**只返回 dict。**
+
+    以前是 `return json.loads(...)`：文件里若是列表/字符串/null（手改、旧版本、
+    写了一半被外部程序补全），这个函数就把它们原样返回给调用方。后果是**永久性**的：
+
+      `_load_desired_states()` 的「首次升级迁移」分支拿到列表 →
+      `_save_desired_states(list)` 把 **列表** 写进 desired_states.json（`json.dumps`
+      对列表同样成功）→ 之后每次启动读到的都是列表 → `desired.get(...)` /
+      `states[room_id] = ...` 抛 `TypeError: list indices must be integers`。
+
+    实测：`room_states.json` 是 `["1946287911"]` 时，`_mark_desired()` 抛 TypeError，
+    而 `api_start_room` 里它是在 `await start_room_async()` **之后**调的 ——
+    机器人已经起来了、接口却回 500「启动失败」，用户再点一次就多一个 Bot。
+    """
     try:
         p = Path(_ROOMS_BASE_DIR).resolve() / _ROOM_STATES_PATH
         if p.exists():
-            return json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {str(k): bool(v) for k, v in data.items()}
+            logger.warning(
+                "room_states.json 顶层不是对象（%s），已忽略；"
+                "为避免把畸形内容迁移成 desired_states，本次不写盘。",
+                type(data).__name__)
     except Exception as exc:
         logger.warning("load room states failed: %s", exc)
     return {}
@@ -323,10 +342,24 @@ def _save_desired_states(states: dict[str, bool]) -> bool:
 
 
 def _mark_desired(room_id: str, running: bool) -> bool:
-    """记下用户对某个房间的期望状态，返回是否成功落盘。"""
-    states = _load_desired_states()
-    states[str(room_id)] = bool(running)
-    return _save_desired_states(states)
+    """记下用户对某个房间的期望状态，返回是否成功落盘。
+
+    **绝不能抛异常**：调用它的时候机器人往往已经启动成功了（`api_start_room`
+    里就在 `await start_room_async()` 之后），这里一抛就变成「机器人在跑、
+    接口回 500 启动失败」，用户再点一次就多一个 Bot。
+
+    「返回的一定是 dict」这个不变量由 `_load_room_states` / `_load_desired_states`
+    各自保证（它们都不许把畸形 JSON 原样返回），所以这里不再重复判形状 ——
+    重复的兜底没有任何测试能反证它，只会掩盖上游的回归。
+    """
+    try:
+        states = _load_desired_states()
+        states[str(room_id)] = bool(running)
+        return _save_desired_states(states)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("mark desired failed: room=%s running=%s err=%s",
+                       room_id, running, exc)
+        return False
 
 
 def _persist_warning(room_id: str, ok: bool, what: str, stopping: bool = False) -> str:
@@ -1380,7 +1413,7 @@ async def _auto_start_rooms() -> None:
         await asyncio.sleep(3)
         cleanup_all_stale_pidfiles()
         saved = _load_room_states()
-        desired = _load_desired_states()
+        desired = _load_desired_states()   # 一定是 dict（见 _load_room_states 的说明）
         rooms = _list_rooms_from_disk()
         if not rooms:
             logger.info("auto-start: no rooms found on disk")
@@ -1611,7 +1644,7 @@ def _room_waiting_login(room_id: str) -> bool:
 
 
 async def _supervise_once() -> None:
-    desired = _load_desired_states()
+    desired = _load_desired_states()   # 一定是 dict（见 _load_room_states 的说明）
     if not desired:
         return
     rooms = {r["room_id"] for r in _list_rooms_from_disk()}
@@ -6210,6 +6243,7 @@ def _import_xml_blocking(
         inserted = 0
         skipped_dup = 0
         skipped_overlap = 0
+        _processed = 0
         # 关键：**分批提交**，不要一次事务写到底。
         # 实时链路（房间机器人的 record_gift_event）和我们在同一个库上抢写锁，
         # sqlite 的 busy_timeout 只有 8s —— 一份 20 万条的 XML 如果整体一个事务，
@@ -6217,16 +6251,45 @@ def _import_xml_blocking(
         # 分批提交把最长持锁时间压到毫秒级；中途失败也不怕：
         # dedupe_key 保证重新导入同一份文件是幂等的，source 保证撤销仍然整批生效。
         commit_every = 2000
-        for ev, key in plan.gifts:
-            if _is_overlap_gift(ev):
-                skipped_overlap += 1
-                continue
-            if store.record_gift_event(ev, dedupe_key=key, source=source, commit=False):
-                inserted += 1
-            else:
-                skipped_dup += 1
-            if inserted and inserted % commit_every == 0:
-                store._conn.commit()
+        try:
+            for ev, key in plan.gifts:
+                _processed += 1
+                if _is_overlap_gift(ev):
+                    skipped_overlap += 1
+                    continue
+                if store.record_gift_event(ev, dedupe_key=key, source=source, commit=False):
+                    inserted += 1
+                else:
+                    skipped_dup += 1
+                if inserted and inserted % commit_every == 0:
+                    store._conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            # **中途失败必须把「已经写进去多少」告诉用户。**
+            # 批次是每 2000 条提交一次的，所以这里很可能已经落了若干条；
+            # 以前异常直接往外抛，端点回一句「写入失败：<异常>」，
+            # 用户什么都不知道 —— 再点一次导入，看到的却是「新增 0（全部重复）」，
+            # 或者干脆又失败一次，永远理不清到底进没进去。
+            # 好消息是重导是幂等的（dedupe_key + source），所以要说的正是这一点。
+            try:
+                store._conn.commit()      # 已经 INSERT 但还没提交的那部分也留下来
+            except Exception:  # noqa: BLE001
+                pass
+            stats.update({
+                "inserted": inserted,
+                "skipped_duplicate": skipped_dup,
+                "skipped_overlap": skipped_overlap,
+                "processed": _processed,
+                "total": len(plan.gifts),
+            })
+            return {
+                "ok": False,
+                "partial": True,
+                "stage": "gifts",
+                "error": (f"写到第 {_processed}/{len(plan.gifts)} 条礼物时出错：{exc}。"
+                          f"已经写入 {inserted} 条（这部分是有效的，不会重复）。"
+                          f"修好后再导入同一份文件不会重复计数。"),
+                "stats": stats,
+            }
         store._conn.commit()
 
         guards_in = 0
@@ -6344,7 +6407,12 @@ async def api_import_danmaku_xml(room_id: str, request: Request):
         # 解析失败、文件里没有可用事件 —— 都是「你给的文件不能用」，
         # 是客户端错误。以前一律 200 + {"ok": false}，前端靠读 body 判断，
         # 但任何用 HTTP 状态判断的调用方都会把它当成功。
-        return JSONResponse(result, status_code=422)
+        #
+        # **但「写了一半失败」不是客户端错误**：那是库锁/磁盘满/数据异常，
+        # 而且已经写进去一部分了，必须回 5xx（让调用方知道要处理），
+        # 同时把 inserted 带出去，用户才知道到底进了多少。
+        status = 500 if result.get("partial") else 422
+        return JSONResponse(result, status_code=status)
     return result
 
 
