@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import app.process_manager as _pm_iso
 
-PORT = 19893
+PORT = 18915
 TOKEN = "test-session-token"
 ROOM = "1999888777"
 
@@ -1056,6 +1056,53 @@ def main() -> int:
         _rows = _c.execute("SELECT COUNT(*) FROM gift_events").fetchone()[0]
         _c.close()
         ok("那 3 条确实落了库（不是只在响应里报个数）", _rows == 3, _rows)
+
+        print("[38] 上舰写入失败：也要说清「礼物进去了、上舰没进」")
+        # 上舰是整批一个事务（失败全回滚，不留半套），但礼物那段已经提交了。
+        # 以前这里异常直接外抛 → 端点回「写入失败：<异常>」，用户不知道礼物到底成没成。
+        _pdb2 = tmp / "partial_guard.db"
+        _orig_guard = _SS.record_guard_event
+        _gcnt = {"n": 0}
+
+        def _gboom(self, *a, **kw):
+            _gcnt["n"] += 1
+            if _gcnt["n"] >= 2:
+                raise OSError("disk I/O error")
+            return _orig_guard(self, *a, **kw)
+
+        _xml2 = ('<?xml version="1.0" encoding="utf-8"?>\n<i>\n'
+                 '  <metadata><record_start_time>2026-06-11T20:00:00+08:00</record_start_time></metadata>\n'
+                 '  <gift ts="10.0" uid="8001" user="a" giftname="辣条" giftcount="1"/>\n'
+                 '  <gift ts="11.0" uid="8002" user="b" giftname="辣条" giftcount="1"/>\n'
+                 '  <guard ts="20.0" uid="8003" user="g1" level="3" count="1"/>\n'
+                 '  <guard ts="22.0" uid="8004" user="g2" level="3" count="1"/>\n'
+                 "</i>")
+        _SS.record_guard_event = _gboom
+        _exc2 = ""
+        try:
+            _r2 = srv._import_xml_blocking(ROOM, str(_pdb2), _xml2.encode(), "pg.xml",
+                                           "xml:pg#1", {}, False, False)
+        except Exception as _exc:  # noqa: BLE001
+            _r2, _exc2 = {}, f"{type(_exc).__name__}: {_exc}"
+        finally:
+            _SS.record_guard_event = _orig_guard
+        if _exc2:
+            ok("_import_xml_blocking 不许把上舰写库异常抛给调用方", False, _exc2)
+        _st2 = _r2.get("stats") or {}
+        ok("上舰失败时 ok=False 且 partial=True",
+           _r2.get("ok") is False and _r2.get("partial") is True, _r2.get("ok"))
+        ok("stage 指明是 guards", _r2.get("stage") == "guards", _r2.get("stage"))
+        ok("带出了已经写入的礼物条数", _st2.get("inserted") == 2, _st2.get("inserted"))
+        ok("错误文案说「礼物已写入 N 条」", "礼物已写入 2 条" in (_r2.get("error") or ""),
+           (_r2.get("error") or "")[:90])
+        ok("错误文案说了上舰整批回滚", "回滚" in (_r2.get("error") or ""),
+           (_r2.get("error") or "")[:90])
+        _c2 = _sq.connect(str(_pdb2))
+        _g_left = _c2.execute("SELECT COUNT(*) FROM guard_events").fetchone()[0]
+        _gift_left = _c2.execute("SELECT COUNT(*) FROM gift_events").fetchone()[0]
+        _c2.close()
+        ok("礼物确实落库了", _gift_left == 2, _gift_left)
+        ok("上舰整批回滚（一行都不留）", _g_left == 0, _g_left)
 
         print("[35] 统计自检 / 修复")
         drift_db = str(room_dir / "data" / "drift.db")

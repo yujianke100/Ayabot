@@ -70,6 +70,14 @@ def main() -> int:
         cur[parts[-1]] = value
         return raw
 
+    def _raises(fn) -> bool:
+        """调用一个应该抛异常的函数，返回是否真的抛了。"""
+        try:
+            fn()
+            return False
+        except Exception:  # noqa: BLE001
+            return True
+
     def expect_error(label: str, raw, must_contain: tuple[str, ...]) -> None:
         p = write_cfg(raw) if isinstance(raw, dict) else raw
         try:
@@ -118,15 +126,58 @@ def main() -> int:
     expect_error("端口写成字符串", mutate("web_ui.port", "八千"), ("web_ui.port", "八千"))
 
     print("[4] YAML 语法错误：要带行号，Tab 缩进要给专门提示")
+    # Tab **用作缩进**才非法（YAML 规范只禁止 indentation 里的 tab），要带行号 + 提示。
+    # 注意 `key:\tvalue` 这种（tab 当分隔符）是**合法** YAML —— 见下面 [4b]。
     p = tmp / "tab.yaml"
-    p.write_text("anchor_uid:\t1\n", encoding="utf-8")
-    expect_error("Tab 缩进", p, ("第 1 行", "Tab", "空格"))
+    p.write_text("anchor_uid:\n\troom_display_id: 1\n", encoding="utf-8")
+    expect_error("Tab 缩进", p, ("第 2 行", "Tab", "空格"))
     p = tmp / "indent.yaml"
     p.write_text("anchor_uid: 1\n  room_display_id: 2\n", encoding="utf-8")
     expect_error("缩进多了一层", p, ("第 2 行", "缩进"))
     p = tmp / "root_list.yaml"
     p.write_text("- a\n- b\n", encoding="utf-8")
     expect_error("根节点是列表", p, ("根节点", "list"))
+
+    print("[4b] C 版 YAML 加载器与原版的行为差异必须写死（别再当回归）")
+    # 上一轮为了让 `/api/rooms` 不卡事件循环，把 YAML 换成 `CSafeLoader`
+    # （解析 3.5KB 配置 2.0ms → 0.29ms）。它对 tab 的容忍度比纯 Python 版**更宽松**：
+    #   `key:\tvalue`（tab 当分隔符）—— 纯 Python 版报错，C 版正常解析
+    # 这不是 bug：YAML 规范只禁止 **缩进** 里的 tab。所以这条要断言「能读出来」，
+    # 否则下次又有人把它当回归"修"回去，然后 UI 慢 7 倍。
+    import yaml as _yaml
+    _tabsep = "anchor_uid:\t1\n"
+    _c = getattr(_yaml, "CSafeLoader", None)
+    ok("环境里有 CSafeLoader（exe 里也打进去了 yaml\\_yaml.*.pyd）", _c is not None)
+    if _c is not None:
+        ok("C 版接受 `key:\\tvalue`（合法 YAML）",
+           _yaml.load(_tabsep, Loader=_c) == {"anchor_uid": 1})
+        ok("纯 Python 版不接受（所以以前误报成语法错误）",
+           _raises(lambda: _yaml.load(_tabsep, Loader=_yaml.SafeLoader)))
+        # 用一份**完整合法**的配置，只把某一行改成 `key:\tvalue`
+        _full = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+        _tabfull = "\n".join(
+            ("anchor_uid:\t" + ln.split(":", 1)[1].lstrip()) if ln.startswith("anchor_uid:")
+            else ln for ln in _full.splitlines()) + "\n"
+        ok("夹具里确实改成了 tab 分隔", "anchor_uid:\t" in _tabfull)
+        p2 = tmp / "tabsep.yaml"
+        p2.write_text(_tabfull, encoding="utf-8")
+        from app.config import load_config as _lc
+        try:
+            _cfg = _lc(str(p2))
+            # example 里是 `anchor_uid: 0`，所以只断言「读出来了、值和原文一致」
+            ok("load_config 能读 tab 当分隔符的完整配置（不再误报）",
+               int(_cfg.anchor_uid) == 0, _cfg.anchor_uid)
+        except Exception as exc:  # noqa: BLE001
+            ok("load_config 能读 tab 当分隔符的配置（不再误报）", False,
+               f"{type(exc).__name__}: {str(exc)[:80]}")
+        # 但**缩进**用 tab 仍然必须报错并点名行号
+        p3 = tmp / "tabindent.yaml"
+        p3.write_text("anchor_uid: 1\n\troom_display_id: 2\n", encoding="utf-8")
+        try:
+            _lc(str(p3))
+            ok("缩进用 tab 仍然报错", False, "居然读成功了")
+        except Exception as exc:  # noqa: BLE001
+            ok("缩进用 tab 仍然报错且带行号", "第 2 行" in str(exc), str(exc)[:90])
 
     print("[5] 非 UTF-8（Windows 记事本另存 GBK）")
     p = tmp / "gbk.yaml"
@@ -173,6 +224,17 @@ def main() -> int:
         if getattr(server, "started", False):
             break
         time.sleep(0.1)
+
+    # 起点必须干净：上一轮（或上一次单独跑）留下的 Bot 进程会占着 pidfile，
+    # 于是 `_is_running()` 直接返回 True → `/start` 回 200「已在运行」，
+    # 断言变成「启动失败要 500」却拿到 200（实测踩过一次，看起来像代码回归）。
+    try:
+        pm.stop_room(ROOM)
+    except Exception:  # noqa: BLE001
+        pass
+    srv.cleanup_all_stale_pidfiles()
+    ok("起点干净：房间没在跑（否则下面测的是「已在运行」分支）",
+       pm.room_status(ROOM) == "stopped", pm.room_status(ROOM))
 
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/rooms/{ROOM}/start",
                                  data=b"", method="POST")

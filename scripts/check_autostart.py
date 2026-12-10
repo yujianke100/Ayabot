@@ -201,7 +201,7 @@ def scenario_autostart(failures: list[str]) -> None:
         f"base_dir 没隔离，不许关总闸：{srv._ROOMS_BASE_DIR}"
     os.environ.pop("AYABOT_NO_AUTOSTART", None)
 
-    config = uvicorn.Config(srv.app, host="127.0.0.1", port=19894, log_level="warning",
+    config = uvicorn.Config(srv.app, host="127.0.0.1", port=18901, log_level="warning",
                             log_config=None)
     server = uvicorn.Server(config)
     th = threading.Thread(target=server.run, daemon=True, name="uvicorn-check")

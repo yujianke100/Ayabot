@@ -246,6 +246,43 @@ def main() -> int:
                  ("导出", exp_yuan)]
         spread = max(v for _n, v in pairs) - min(v for _n, v in pairs)
         ok("三个「元」口径的最大差 < 0.51", spread < 0.51, {n: round(v, 2) for n, v in pairs})
+
+        print("[8] 排行榜的并列必须有确定顺序（不许两次刷新互相换位）")
+        # 真实数据里就有一对：1946287911 的 uid 1776266281（12 条/12 件，
+        # 精确 1.2000000000000002 元）和 13149587（3 条/12 件，精确 1.2 元），
+        # 两者都四舍五入成 1.2。只写 `ORDER BY total DESC` 时谁在前由 SQLite
+        # 排序器的内部顺序决定 —— 用户看到自己的名次一会儿上一会儿下。
+        # 现在要求 ORDER BY 里带确定性的次级键（件数、uid）。
+        # 只匹配**真正的 ORDER BY 子句**。第一版把注释也写进了 marker，
+        # 于是把 ORDER BY 改回 `ORDER BY total DESC` 时注释还在 → 断言照样绿
+        # （反向验证实测零 FAIL）。这是「断言匹配到注释」的典型假绿。
+        import re as _re
+        _src = (ROOT / "app" / "web" / "server.py").read_text(encoding="utf-8")
+        for want, fn_name in (
+                (r"ORDER BY total DESC, gift_num_total DESC, uid ASC",
+                 "_room_ranking_blocking"),
+                (r"ORDER BY total_value DESC, total_count DESC, uid ASC",
+                 "_external_ranking_blocking"),
+                (r"ORDER BY total_val DESC, gift_count DESC, uid ASC",
+                 "_api_ranking_blocking")):
+            # 去掉注释行后再找，避免 marker 被注释命中
+            _code_only = "\n".join(ln.split("--", 1)[0] if ln.strip().startswith("--")
+                                    else ln for ln in _src.splitlines())
+            ok(f"{fn_name} 的 ORDER BY 带确定性次级键", want in _code_only)
+
+        # 行为断言：同一库连查 5 次，顺序必须完全一致
+        _orders = []
+        for _ in range(5):
+            _rk = srv._room_ranking_blocking(ROOM, "", "", "all")
+            _orders.append([int(x["uid"]) for x in (_rk.get("ranking") or [])])
+        ok("排行连查 5 次顺序一致", all(o == _orders[0] for o in _orders) and bool(_orders[0]),
+           len(_orders[0]))
+        # 并且并列时 uid 升序（次级键真的生效）
+        _rowsv = [(int(x["uid"]), x["total"], int(x["gift_count"]))
+                  for x in (srv._room_ranking_blocking(ROOM, "", "", "all").get("ranking") or [])]
+        _viol = [(a, b) for a, b in zip(_rowsv, _rowsv[1:])
+                 if a[1] == b[1] and a[2] == b[2] and a[0] > b[0]]
+        ok("并列时按 uid 升序", not _viol, _viol[:2])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

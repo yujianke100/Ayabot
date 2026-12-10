@@ -153,6 +153,7 @@ def main() -> int:
         return 1
 
     results: list[tuple[str, str, float, str]] = []
+    flaky_reason: dict[str, str] = {}
     real_before = _snapshot_real_state()
     bots_at_start = _running_bot_pids()
     print(f"真实部署指纹：{len(real_before)} 个文件")
@@ -227,7 +228,9 @@ def main() -> int:
         # 真实回归是确定性的，重试仍会失败；靠这条把噪声和回归分开，
         # 重试才过的单独标 FLAKY 而不是 PASS，不掩盖问题。
         flaky = False
+        first_fail_out = ""
         if rc != 0:
+            first_fail_out = out
             rc2, out2 = _run_once()
             if rc2 == 0:
                 flaky = True
@@ -235,6 +238,13 @@ def main() -> int:
         elapsed = time.time() - started
         verdict = judge(rc, flaky, out)
         results.append((p.stem, verdict, elapsed, out))
+        if flaky:
+            # 把**第一次**失败的原因留下来。以前只记「重试才通过」，
+            # 于是这条信息等于没有 —— 真回归和端口抖动的唯一区别就在这里。
+            flaky_reason[p.stem] = "\n".join(
+                ln for ln in first_fail_out.splitlines()
+                if ln.strip().startswith(("FAIL", "Traceback", "Error", "错误"))
+                or "error" in ln.lower())[:1200] or first_fail_out.strip()[-600:]
         print(f"  {verdict:4s}  {p.stem:32s} {elapsed:6.1f}s")
 
     # ── 真实部署污染哨兵 ──────────────────────────────────────────────
@@ -261,8 +271,14 @@ def main() -> int:
     if release_fails:
         print("  发版状态未通过（不影响代码门禁）：" + ", ".join(r[0] for r in release_fails))
     if flakies:
-        print("  重试才通过（首次失败：端口/连接抖动，或 CDN 镜像缓存状态）："
+        print("  重试才通过（首次失败原因见下）："
               + ", ".join(r[0] for r in flakies))
+        for name, _v, _e, _o in flakies:
+            reason = flaky_reason.get(name, "")
+            if reason:
+                print(f"\n  --- {name} 首次失败 ---")
+                for ln in reason.strip().splitlines()[:8]:
+                    print(f"      {ln.strip()[:150]}")
     if skips:
         print("  跳过：" + ", ".join(r[0] for r in skips))
     for name, _, elapsed, out in code_fails:

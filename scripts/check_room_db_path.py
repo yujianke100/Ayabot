@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import app.process_manager as _pm_iso
 
-PORT = 19897
+PORT = 18925
 TOKEN = "test-session-token"
 API_TOKEN = "ext-api-token"
 ROOM = "1977000111"

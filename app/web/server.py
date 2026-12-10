@@ -40,7 +40,8 @@ import uvicorn
 from bilibili_api import live
 
 from app import tzutil
-from app.config import ConfigError, DEFAULT_ROOMS_DIR, atomic_write_text, norm_path
+from app.config import (ConfigError, DEFAULT_ROOMS_DIR, atomic_write_text, norm_path,
+                        yaml_load_text)
 from app.danmaku_xml import MAX_XML_BYTES as _MAX_XML_BYTES
 from app.process_manager import start_room, stop_room, restart_room, room_status, clean_room, clean_room_async, set_rooms_base_dir, start_room_async, stop_room_async, restart_room_async, start_periodic_log_cleanup, register_periodic_task, cleanup_all_stale_pidfiles, last_exit_code
 from app.version import get_version, get_version_display
@@ -508,7 +509,7 @@ def _fallback_read_config() -> None:
     global _DB_PATH, AUTH_USER, AUTH_PASS, _CONFIG_YAML_PATH, _LLM_CONFIG_DICT, _ROOMS_BASE_DIR, _API_TOKEN, _API_DOMAIN
     _cfg_path = Path("config.yaml")
     if _cfg_path.exists():
-        _raw = yaml.safe_load(_cfg_path.read_text(encoding="utf-8")) or {}
+        _raw = yaml_load_text(_cfg_path.read_text(encoding='utf-8')) or {}
         _DB_PATH = str(_raw.get("storage", {}).get("sqlite_path", "data/bot.db"))
         if not os.path.isabs(_DB_PATH):
             _DB_PATH = str(_cfg_path.parent / _DB_PATH)
@@ -2098,7 +2099,8 @@ def _api_ranking_blocking(start: str, end: str, gift_type: str = "all"):
             FROM gift_events
             WHERE {where_clause}
             GROUP BY uid
-            ORDER BY total_val DESC
+            -- 并列必须有确定性顺序（见 _room_ranking_blocking 里的说明）
+            ORDER BY total_val DESC, gift_count DESC, uid ASC
             LIMIT 20
             """,
             params,
@@ -2545,7 +2547,7 @@ async def api_save_llm_config(request: Request):
     # 回写到 config.yaml
     try:
         cfg_path = Path(_CONFIG_YAML_PATH)
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
 
         llm_section = raw.setdefault("llm", {})
         llm_section["enabled"] = _LLM_CONFIG_DICT.get("enabled", False)
@@ -2956,7 +2958,7 @@ def _apply_general_to_rooms(body: dict, old_global: dict | None = None
         if not cfg.is_file():
             continue
         try:
-            room_raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+            room_raw = yaml_load_text(cfg.read_text(encoding='utf-8')) or {}
         except Exception as exc:  # noqa: BLE001
             failed.append({"room_id": d.name, "error": str(exc)[:200]})
             continue
@@ -3011,7 +3013,7 @@ async def api_save_general_config(request: Request):
     def _do_save() -> tuple[JSONResponse | None, list[str], list[dict], list[dict], int]:
         old_global: dict = {}
         try:
-            old_global = yaml.safe_load(
+            old_global = yaml_load_text(
                 Path(_CONFIG_YAML_PATH).read_text(encoding="utf-8")) or {}
         except Exception as exc:  # noqa: BLE001
             logger.debug("读取旧全局配置失败（按「无旧值」处理）：%s", exc)
@@ -3984,6 +3986,36 @@ async def _resolve_room_id(anchor_uid: int) -> int:
         raise ValueError(f"无法解析直播间号 (UID={anchor_uid}): {exc}") from exc
 
 
+#: 房间 config.yaml 的解析缓存：`{(绝对路径, mtime_ns, size): dict}`。
+#: `/api/rooms` 每次请求都要列出全部房间并解析每一份 config.yaml —— 纯 Python
+#: PyYAML 解析一份 3.5KB 配置要 2.0ms，30 个房间就是 60ms，而且**每次都重新解析**。
+#: 配置文件的改动一定有 mtime/size 变化，按这两项缓存命中率接近 100%。
+_ROOM_CFG_CACHE: dict[tuple[str, int, int], dict] = {}
+_ROOM_CFG_CACHE_MAX = 200
+
+
+def _room_cfg_cached(cfg_path: Path) -> dict:
+    """按 (路径, mtime_ns, size) 缓存房间配置的解析结果，失败时返回空 dict。"""
+    try:
+        st = cfg_path.stat()
+    except OSError:
+        return {}
+    key = (str(cfg_path), st.st_mtime_ns, st.st_size)
+    hit = _ROOM_CFG_CACHE.get(key)
+    if hit is not None:
+        return hit
+    try:
+        cfg = _cfg_dict(yaml_load_text(cfg_path.read_text(encoding="utf-8")))
+    except Exception:  # noqa: BLE001 - 配置坏掉时不该让房间列表整页 500
+        cfg = {}
+    if len(_ROOM_CFG_CACHE) >= _ROOM_CFG_CACHE_MAX:
+        # 只留最近的一批：房间被删/改过很多次时旧键会一直留着
+        for k in list(_ROOM_CFG_CACHE)[: _ROOM_CFG_CACHE_MAX // 2]:
+            _ROOM_CFG_CACHE.pop(k, None)
+    _ROOM_CFG_CACHE[key] = cfg
+    return cfg
+
+
 def _list_rooms_from_disk() -> list[dict[str, Any]]:
     """扫描 rooms/ 目录列出所有房间."""
     from app.config import DEFAULT_ROOMS_DIR
@@ -3998,11 +4030,8 @@ def _list_rooms_from_disk() -> list[dict[str, Any]]:
         cfg_path = d / "config.yaml"
         if not cfg_path.exists():
             continue
-        # 读取关键信息
-        try:
-            cfg = _cfg_dict(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
-        except Exception:
-            cfg = {}
+        # 读取关键信息（按 mtime+size 缓存，别每个请求都重新解析 YAML）
+        cfg = _room_cfg_cached(cfg_path)
         rooms.append({
             "room_id": room_id,
             "anchor_uid": cfg.get("anchor_uid", 0),
@@ -4038,9 +4067,16 @@ async def api_bilibili_user_info(mid: int):
         return {"code": -1, "name": "", "error": str(exc)}
 
 
-@app.get("/api/rooms")
-async def api_list_rooms(request: Request):
-    """列出所有房间及状态."""
+def _rooms_list_blocking() -> list[dict[str, Any]]:
+    """列出所有房间及状态（**同步**，必须放到线程里跑）。
+
+    以前这一整段直接写在 `async def api_list_rooms` 里：解析每个房间的 config.yaml
+    （纯 Python PyYAML 2ms/份）、`room_status()` 查进程、每个房间读两份状态 JSON。
+    30 个房间实测把 uvicorn 的事件循环卡住 **351ms**，60 个房间 **551ms**。
+    冻结 exe 里 WebUI 和所有 Bot 共用一条事件循环 —— 界面刷新一下，所有直播间的
+    弹幕处理、心跳写入、消息发送全部停摆；心跳写不进去还会被守护进程判成假死重启。
+    （和上一轮 `api_save_general_config` 195ms 是同一类问题。）
+    """
     # 从 process_manager 查询状态
     rooms = _list_rooms_from_disk()
     # 补齐 account_nick
@@ -4359,6 +4395,15 @@ async def api_list_rooms(request: Request):
             r["status_note"] = "运行中（弹幕连接不正常）"
         elif r.get("status") == "running" and r.get("bg_dead"):
             r["status_note"] = "运行中（部分功能已停摆）"
+    return rooms
+
+
+@app.get("/api/rooms")
+async def api_list_rooms(request: Request):
+    """列出所有房间及状态."""
+    # 逐房间读配置/心跳/凭证状态是同步 IO + YAML 解析，房间一多就把事件循环卡住
+    # （30 个房间实测 351ms）。整段丢线程，循环上只留便宜的权限过滤。
+    rooms = await asyncio.to_thread(_rooms_list_blocking)
     # 根据用户角色过滤
     token = request.cookies.get("session", "")
     _, role, allowed = _user_role(token)
@@ -4836,7 +4881,7 @@ def _load_room_raw_config_state(room_id: str) -> tuple[Path, dict | None, str]:
     if not cfg_path.exists():
         return cfg_path, None, ""
     try:
-        raw = _cfg_dict(yaml.safe_load(cfg_path.read_text(encoding="utf-8")))
+        raw = _cfg_dict(yaml_load_text(cfg_path.read_text(encoding='utf-8')))
     except Exception as exc:  # noqa: BLE001
         return cfg_path, None, f"{cfg_path} 读取失败：{exc}"
     return cfg_path, raw, ""
@@ -5059,7 +5104,7 @@ async def api_llm_config_import(request: Request):
     # 回写 config.yaml
     try:
         cfg_path = Path(_CONFIG_YAML_PATH)
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
         raw["llm"] = {k: _LLM_CONFIG_DICT.get(k) for k in ("enabled","provider","api_key","base_url","model","wake_word","temperature","top_p","max_tokens","system_prompt")}
         raw["llm"]["context"] = _LLM_CONFIG_DICT.get("context", {})
         atomic_write_text(cfg_path,
@@ -5102,7 +5147,7 @@ def _list_accounts() -> list[dict[str, Any]]:
         meta = {}
         if meta_path.exists():
             try:
-                meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) or {}
+                meta = yaml_load_text(meta_path.read_text(encoding='utf-8')) or {}
             except Exception:
                 meta = {}
         has_cred = cred_path.exists()
@@ -5129,7 +5174,7 @@ def _get_account_rooms(uid: str) -> list[dict[str, Any]]:
         if not cfg_path.exists():
             continue
         try:
-            cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+            cfg = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
         except Exception:
             continue
         account_uid = cfg.get("account_uid", "")
@@ -5409,7 +5454,7 @@ async def api_delete_account(uid: str):
             if not cfg_path.exists():
                 continue
             try:
-                cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+                cfg = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
             except Exception:
                 continue
             if str(cfg.get("account_uid", "")) == str(uid):
@@ -5442,7 +5487,7 @@ async def api_update_account_nickname(uid: str, request: Request):
         return JSONResponse({"error": "nickname required"}, status_code=400)
     meta_path = _get_account_dir(uid) / "meta.yaml"
     try:
-        meta = yaml.safe_load(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        meta = yaml_load_text(meta_path.read_text(encoding='utf-8')) if meta_path.exists() else {}
     except Exception:
         meta = {}
     meta["nickname"] = nickname
@@ -5552,7 +5597,7 @@ def _room_db_path(room_id: str) -> Path:
 
     rel = "data/bot.db"
     try:
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
         storage = raw.get("storage") if isinstance(raw, dict) else None
         if isinstance(storage, dict) and storage.get("sqlite_path"):
             rel = str(storage["sqlite_path"])
@@ -5674,7 +5719,13 @@ def _room_ranking_blocking(room_id: str, rStart: str, rEnd: str, rType: str) -> 
                    ROUND(SUM(CASE WHEN is_blind_box=1 THEN CAST(actual_value AS REAL) / 10.0 ELSE CAST(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.total_coin') END AS REAL) / 1000.0 END), 2) as total,
                    ROUND(SUM(CAST(profit_value AS REAL) / 10.0), 2) as total_profit
             FROM gift_events WHERE {where_sql}
-            GROUP BY uid ORDER BY total DESC LIMIT 50
+            GROUP BY uid
+            -- **必须有确定性的并列打破规则**。只用 `total DESC` 时，两个总额相同的
+            -- 用户（真实数据里 1.2000000000000002 和 1.2 都四舍五入成 1.2）谁在前
+            -- 由 SQLite 排序器的内部顺序决定，两次刷新可能互换，用户看到排行在跳。
+            -- 实测 1946287911 里 uid 1776266281(12条/12件) 与 13149587(3条/12件)
+            -- 就是这种并列：一次 API 在前、一次 SQL 在前。
+            ORDER BY total DESC, gift_num_total DESC, uid ASC LIMIT 50
         """, params)
         rows = cur.fetchall()
         conn.close()
@@ -6294,24 +6345,45 @@ def _import_xml_blocking(
 
         guards_in = 0
         guards_dup = 0
-        for g in plan.guards:
-            if _is_overlap_guard(g):
-                continue
-            # record_guard_event 走 UPSERT：命中已有 (uid, start_time) 时也只 rowcount=1，
-            # 所以先查一次，才能把"新增"和"已存在"分开报给用户。
-            # 同样要带 `AND start_time > 0`：索引是部分索引（WHERE start_time > 0），
-            # 少了这个条件 SQLite 用不上它，每条都是全表扫描（和预检那里同一个坑）。
-            # 顺带也是语义对齐：start_time=0 的行本来就不参与 UPSERT 去重。
-            exists = store._conn.execute(
-                "SELECT 1 FROM guard_events WHERE uid = ? AND start_time = ? "
-                "AND start_time > 0 LIMIT 1",
-                (g["uid"], g["start_time"])).fetchone()
-            if exists:
-                guards_dup += 1
-                continue
-            # 一条条写但不单独提交：中途失败时整批上舰回滚，不会留下半套记录
-            if store.record_guard_event(commit=False, **g):
-                guards_in += 1
+        try:
+            for g in plan.guards:
+                if _is_overlap_guard(g):
+                    continue
+                # record_guard_event 走 UPSERT：命中已有 (uid, start_time) 时也只 rowcount=1，
+                # 所以先查一次，才能把"新增"和"已存在"分开报给用户。
+                # 同样要带 `AND start_time > 0`：索引是部分索引（WHERE start_time > 0），
+                # 少了这个条件 SQLite 用不上它，每条都是全表扫描（和预检那里同一个坑）。
+                # 顺带也是语义对齐：start_time=0 的行本来就不参与 UPSERT 去重。
+                exists = store._conn.execute(
+                    "SELECT 1 FROM guard_events WHERE uid = ? AND start_time = ? "
+                    "AND start_time > 0 LIMIT 1",
+                    (g["uid"], g["start_time"])).fetchone()
+                if exists:
+                    guards_dup += 1
+                    continue
+                # 一条条写但不单独提交：中途失败时整批上舰回滚，不会留下半套记录
+                if store.record_guard_event(commit=False, **g):
+                    guards_in += 1
+        except Exception as exc:  # noqa: BLE001
+            # 上舰这一段是**整批一个事务**（中途失败全回滚，不留半套记录）。
+            # 但礼物那一段已经提交了，所以必须告诉用户「礼物进去了、上舰没进」，
+            # 而不是一句干巴巴的「写入失败」让他不知道该不该重导。
+            stats.update({
+                "inserted": inserted,
+                "skipped_duplicate": skipped_dup,
+                "skipped_overlap": skipped_overlap,
+                "guards_inserted": 0,
+                "guards_duplicate": guards_dup,
+            })
+            return {
+                "ok": False,
+                "partial": True,
+                "stage": "guards",
+                "error": (f"礼物已写入 {inserted} 条（有效，不会重复），"
+                          f"但写入大航海记录时出错：{exc}。"
+                          f"上舰这一批整体回滚了，同一条也不会重复。"),
+                "stats": stats,
+            }
         store._conn.commit()
 
         stats.update({
@@ -7257,7 +7329,7 @@ async def api_external_generate_key(request: Request):
     # 保存到 config.yaml
     try:
         cfg_path = Path(_CONFIG_YAML_PATH)
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
         web_ui = _ensure_web_ui(raw)
         web_ui["api_token"] = new_key
         atomic_write_text(
@@ -7293,7 +7365,7 @@ async def api_external_clear_key():
     _API_TOKEN = ""
     try:
         cfg_path = Path(_CONFIG_YAML_PATH)
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
         web_ui = _ensure_web_ui(raw)
         web_ui["api_token"] = ""
         atomic_write_text(
@@ -7360,7 +7432,9 @@ def _external_ranking_blocking(db_path: Path, period, gift_type, limit) -> dict:
             FROM gift_events
             WHERE {where}
             GROUP BY uid
-            ORDER BY total_value DESC
+            -- 并列必须有确定性顺序：这个接口是给 overlay 高频轮询的，
+            -- 顺序抖动会让观众看到自己的名次一会儿上一会儿下。
+            ORDER BY total_value DESC, total_count DESC, uid ASC
             LIMIT ?
         """, params + [limit])
         rows = cur.fetchall()
@@ -7539,7 +7613,7 @@ async def api_external_save_domain(request: Request):
 
     try:
         cfg_path = Path(_CONFIG_YAML_PATH)
-        raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        raw = yaml_load_text(cfg_path.read_text(encoding='utf-8')) or {}
         web_ui = _ensure_web_ui(raw)
         web_ui["api_domain"] = domain
         atomic_write_text(

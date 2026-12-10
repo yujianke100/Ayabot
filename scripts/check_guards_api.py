@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-PORT = 19894
+PORT = 18903
 USER, PASS = "preview", "preview123"
 ROOM_ID = "1946287911"
 

@@ -123,10 +123,6 @@ jobs:
             --method POST \
             --input - <<< "{\"repository_ids\":[$REPO_ID]}" 2>/dev/null && echo "仓库关联成功" || \
           echo "仓库关联跳过（可能已关联）"
-              curl -s -X DELETE \
-                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-                "https://api.github.com/orgs/$ORG/packages/container/$PACKAGE/versions/$vid" 2>/dev/null || true
-            done
           echo "=== 初始化完成 ==="
 
       - name: Extract metadata for Docker Hub

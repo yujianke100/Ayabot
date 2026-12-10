@@ -169,7 +169,7 @@ def _http_checks(tmp: Path) -> list[str]:
     from app.config import load_config
     from app.web import server as srv
 
-    port = 19893
+    port = 18913
     token = "cfg-reload-token"
     room = "1946287911"
     out: list[str] = []
@@ -258,6 +258,33 @@ def _http_checks(tmp: Path) -> list[str]:
         ok2("返回 hot_applied = instant（同进程当场重载）",
             payload.get("hot_applied") == "instant", payload.get("hot_applied"))
         ok2("确实调用了 robot.reload_config", bool(reloaded), len(reloaded))
+
+        # ── 房间列表不能读到旧配置（`_list_rooms_from_disk` 现在按 mtime+size 缓存）──
+        # 缓存是我为了让 `/api/rooms` 不卡事件循环加的。它一旦判错失效条件，
+        # 用户改完 `bot_name` / `port` / `anchor_uid`，列表里永远是旧值 ——
+        # 而且「保存成功」的提示还在，用户会以为保存没生效。
+        code, list_before = call("/api/rooms")
+        before_name = ""
+        try:
+            for r in json.loads(list_before).get("rooms") or []:
+                if r.get("room_id") == room:
+                    before_name = r.get("bot_name") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        data2 = json.loads(cfg_body) if code == 200 else {}
+        data2.setdefault("web_ui", {})["bot_name"] = "改名后的机器人"
+        code, _sb = call(f"/api/rooms/{room}/config", "POST", data2)
+        ok2("改 bot_name 保存 200", code == 200, code)
+        code, list_after = call("/api/rooms")
+        after_name = ""
+        try:
+            for r in json.loads(list_after).get("rooms") or []:
+                if r.get("room_id") == room:
+                    after_name = r.get("bot_name") or ""
+        except Exception:  # noqa: BLE001
+            pass
+        ok2("房间列表立刻反映新的 bot_name（缓存不能用旧值）",
+            after_name == "改名后的机器人", f"{before_name!r} -> {after_name!r}")
 
         # 期望状态写失败 → persist_warning 必须非空
         orig_save = srv._save_desired_states

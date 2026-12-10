@@ -388,6 +388,26 @@ def _validate_sections(data: dict[str, Any], path: Path) -> None:
             )
 
 
+#: YAML 的**快速**加载器。PyYAML 的纯 Python scanner 解析一份 3.5KB 的
+#: `config.yaml` 要 2.0ms，C 版只要 0.29ms（7 倍）。`/api/rooms` 每次请求都要解析
+#: **每一个**房间的配置，30 个房间就是 60ms+，全部跑在 uvicorn 的事件循环上 ——
+#: 冻结 exe 里 WebUI 和所有 Bot 共用一条循环，界面刷新一下所有直播间都哑一下。
+#: `_yaml` 在 exe 里是打进去了的（`yaml\_yaml.cp314-win_amd64.pyd`），
+#: 但仍然保留纯 Python 兜底：装的是不用 C 扩展的发行版时不能直接崩。
+_YAML_FAST_LOADER = getattr(yaml, "CSafeLoader", None) or yaml.SafeLoader
+
+
+def yaml_load_text(text: str) -> Any:
+    """用最快的可用加载器解析 YAML 文本。"""
+    return yaml.load(text, Loader=_YAML_FAST_LOADER)
+
+
+def yaml_load_file(path: Path) -> Any:
+    """用最快的可用加载器解析 YAML 文件。"""
+    with path.open("r", encoding="utf-8") as f:
+        return yaml.load(f, Loader=_YAML_FAST_LOADER)
+
+
 def _read_yaml(path: Path) -> dict[str, Any]:
     """读 YAML，并把语法错误变成「哪个文件、第几行」。
 
@@ -396,8 +416,7 @@ def _read_yaml(path: Path) -> dict[str, Any]:
     用户看到这行完全不知道是自己的 config.yaml 缩进用了 tab。
     """
     try:
-        with path.open("r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+        data = yaml_load_file(path) or {}
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f"第 {mark.line + 1} 行第 {mark.column + 1} 列" if mark else ""

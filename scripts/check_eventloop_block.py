@@ -106,8 +106,14 @@ def main() -> int:
         print("FAILED: uvicorn 未启动")
         return 1
 
-    def measure(heavy_path: str, label: str) -> tuple[float, float]:
-        """同时发重请求 + 轻请求，返回 (重请求耗时, 轻请求耗时)。"""
+    def measure(heavy_path: str, label: str,
+                delay: float = 0.08) -> tuple[float, float]:
+        """同时发重请求 + 轻请求，返回 (重请求耗时, 轻请求耗时)。
+
+        `delay` 是「轻请求比重请求晚发多久」。要让阻塞**充分暴露**，
+        这个延迟必须远小于重请求本身的耗时 —— 否则重叠窗口只有末尾一小段，
+        同步版也只会拖慢几十毫秒（实测：0.08s 延迟 + 102ms 重请求 → 只拖 23ms）。
+        """
         heavy_s = [0.0]
         light_s = [0.0]
 
@@ -120,7 +126,7 @@ def main() -> int:
 
         ht = threading.Thread(target=heavy)
         ht.start()
-        time.sleep(0.08)          # 让重请求先进入服务端
+        time.sleep(delay)         # 让重请求先进入服务端
         t = time.time()
         _get("/api/time")
         light_s[0] = time.time() - t
@@ -210,6 +216,48 @@ def main() -> int:
         # /api/external/user_stats 要 6.7 秒；有索引是毫秒级。
         # 而且老库不会自动补建（CREATE TABLE IF NOT EXISTS 不会重跑整段），
         # 所以必须在 _migrate_schema 里也执行一次。
+        # ── 5. /api/rooms 在「房间多」时不许卡住事件循环 ──
+        # 这是**用户每次打开界面都会打**的接口（列表还会轮询）。它逐房间
+        # 解析 config.yaml + 读两份状态 JSON + 查进程 —— 房间越多越慢。
+        # 实测 30 个房间：修之前循环停顿 351ms、60 个房间 551ms。
+        # 冻结 exe 里 WebUI 和所有 Bot 共一条循环 → 刷新界面 = 所有直播间停摆。
+        print("[5] /api/rooms（60 个房间）不能卡住事件循环")
+        ex_txt = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+        for i in range(60):
+            rid = f"91{i:06d}"
+            d = tmp / "rooms" / rid
+            (d / "data").mkdir(parents=True, exist_ok=True)
+            (d / "config.yaml").write_text(ex_txt, encoding="utf-8")
+            (d / "data" / "bot_status.json").write_text(
+                json.dumps({"ts": int(time.time()), "phase": "running"}), encoding="utf-8")
+        srv._ROOM_CFG_CACHE.clear()
+        # delay 要小：同步版重请求约 200ms，晚发 20ms → 重叠约 180ms，阻塞才暴露得出来
+        heavy_rooms, light_rooms = measure("/api/rooms", "/api/rooms(61 个房间)",
+                                           delay=0.02)
+        ok(f"/api/rooms 期间 /api/time 仍在 {light_rooms*1000:.0f}ms 内返回（< 300ms）",
+           light_rooms < 0.3, f"{light_rooms*1000:.0f}ms")
+
+        # 反向验证：把 to_thread 换回同步，必须复现阻塞 —— 否则上面那条断言
+        # 只是「请求很快」，没证明「没有卡住循环」。
+        srv.asyncio.to_thread = _inline  # type: ignore[assignment]
+        try:
+            _, light_rooms_sync = measure("/api/rooms", "/api/rooms(同步)", delay=0.02)
+        finally:
+            srv.asyncio.to_thread = real_to_thread  # type: ignore[assignment]
+        ok(f"同步调用时轻请求被明显拖慢（{light_rooms_sync*1000:.0f}ms，应 > 100ms）",
+           light_rooms_sync > 0.1, f"{light_rooms_sync*1000:.0f}ms")
+        print(f"  → 对比：{light_rooms*1000:.0f}ms（线程） vs "
+              f"{light_rooms_sync*1000:.0f}ms（同步）")
+
+        # 房间数不能因为「丢线程」就丢掉 —— 31 个必须都列出来
+        _, body_rooms = _get("/api/rooms")
+        try:
+            _parsed = json.loads(body_rooms)
+            listed = len(_parsed.get("rooms") or []) if isinstance(_parsed, dict) else -1
+        except Exception:  # noqa: BLE001
+            listed = -1
+        ok(f"61 个房间都列出来了（实际 {listed}）", listed == 61, listed)
+
         print("[4] 按用户查询必须走索引")
         import sqlite3
         conn = sqlite3.connect(str(db))

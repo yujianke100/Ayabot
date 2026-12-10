@@ -39,7 +39,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import app.process_manager as _pm_iso
 
-PORT = 19894
+PORT = 18905
 ROOM_A = "1900000333"
 ROOM_B = "1900000444"
 TOK_ADMIN = "tok-admin-20"

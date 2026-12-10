@@ -43,7 +43,7 @@ import yaml  # noqa: E402
 
 SERVER = ROOT / "app" / "web" / "server.py"
 BOT = ROOT / "app" / "bot.py"
-PORT = int(os.environ.get("AYABOT_SETTINGS_PORT") or 19894)
+PORT = int(os.environ.get("AYABOT_SETTINGS_PORT") or 18907)
 fails: list[str] = []
 
 

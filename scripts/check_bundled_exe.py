@@ -134,6 +134,16 @@ def main(exe_path: str) -> int:
         if not has_sh:
             failures.append("tzdata 里缺 Asia/Shanghai")
 
+    # PyYAML 的 C 扩展必须打进去：`/api/rooms` 每次要解析每个房间的 config.yaml，
+    # 纯 Python 版 2.0ms/份、C 版 0.29ms/份。缺了不会崩（代码有 SafeLoader 兜底），
+    # 但界面上「房间一多就卡」会悄悄回来 —— 这是那种没人会想到去看的退化。
+    yaml_c = [k for k in arch.toc if "yaml" in k.replace("\\", "/").lower()
+              and k.lower().endswith(".pyd")]
+    ok = len(yaml_c) > 0
+    print(f"  {'OK ' if ok else 'MISS'} PyYAML C 扩展（{len(yaml_c)} 个：{yaml_c[:1]}）")
+    if not ok:
+        failures.append("exe 里没有 PyYAML 的 C 扩展（_yaml*.pyd），UI 会慢 7 倍")
+
     for mod in EXPECTED_MODULES:
         ok = mod in names
         print(f"  {'OK ' if ok else 'MISS'} 模块 {mod}")

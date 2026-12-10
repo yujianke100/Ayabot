@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-PORT = 19897
+PORT = 18923
 
 # 文件 -> (最小字节数, 必须出现的特征串)
 VENDOR = {

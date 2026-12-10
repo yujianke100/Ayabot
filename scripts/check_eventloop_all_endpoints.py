@@ -154,6 +154,47 @@ def main() -> int:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+    print("[3b] /api/rooms 的逐房间工作必须在 to_thread 里（房间越多越致命）")
+    # 用户真实反馈路径的前置条件：界面会**反复**打 /api/rooms（列表轮询）。
+    # 它逐房间读 config.yaml + 两份状态 JSON + 查进程，房间一多就是几百毫秒。
+    # 实测（30 个房间，同一事件循环上的协程采样）：修之前循环停顿 351ms，
+    # 60 个房间 551ms。冻结 exe 里 WebUI 和所有 Bot 共一条循环，
+    # 所以「刷新一下界面」= 所有直播间停摆 0.35~0.55 秒。
+    _tree2 = ast.parse(src_path.read_text(encoding="utf-8"))
+    _api = next((n for n in _tree2.body
+                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "api_list_rooms"), None)
+    ok("找得到 api_list_rooms", _api is not None)
+    if _api is not None:
+        _txt = src_path.read_text(encoding="utf-8")
+        body = ast.get_source_segment(_txt, _api) or ""
+        ok("api_list_rooms 用 asyncio.to_thread", "asyncio.to_thread" in body, body[:120])
+        ok("同步实现 _rooms_list_blocking 存在", "_rooms_list_blocking" in body)
+        ok("api_list_rooms 自己不再调 _list_rooms_from_disk",
+           "_list_rooms_from_disk" not in body)
+        _blk = next((n for n in _tree2.body
+                     if isinstance(n, ast.FunctionDef) and n.name == "_rooms_list_blocking"), None)
+        ok("_rooms_list_blocking 是纯同步（没有 await）",
+           _blk is not None and not any(isinstance(x, ast.Await) for x in ast.walk(_blk)))
+
+    print("[3c] YAML 必须走最快的可用加载器")
+    # 纯 Python PyYAML 解析一份 3.5KB 配置要 2.0ms，C 版 0.29ms。exe 里
+    # `yaml\_yaml.cp314-win_amd64.pyd` 是打进去了的，所以 C 版能用；
+    # 但代码必须走 `yaml_load_text` / `yaml_load_file`，否则等于白装。
+    _cfg_src = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
+    ok("config.py 定义了 _YAML_FAST_LOADER", "_YAML_FAST_LOADER" in _cfg_src)
+    ok("优先用 CSafeLoader（有兜底）",
+       'getattr(yaml, "CSafeLoader", None) or yaml.SafeLoader' in _cfg_src)
+    ok("导出了 yaml_load_text / yaml_load_file",
+       "def yaml_load_text(" in _cfg_src and "def yaml_load_file(" in _cfg_src)
+    _srv_src = src_path.read_text(encoding="utf-8")
+    ok("server.py 不再直接用 yaml.safe_load", "yaml.safe_load" not in _srv_src,
+       [ln.strip()[:80] for ln in _srv_src.splitlines() if "yaml.safe_load" in ln][:3])
+    ok("server.py 引了 yaml_load_text", "yaml_load_text" in _srv_src)
+    # 房间配置必须按 mtime+size 缓存，否则每次列表都重新解析 N 份 YAML
+    ok("有 _room_cfg_cached 缓存", "_room_cfg_cached" in _srv_src)
+    ok("缓存键含 mtime_ns 和 size",
+       "st.st_mtime_ns, st.st_size" in _srv_src)
+
     print("[4] 同步实现里不许有 await")
     for fn in ("_danmaku_log_blocking", "_danmaku_dates_blocking",
                "_danmaku_export_blocking", "_danmaku_clear_blocking"):
