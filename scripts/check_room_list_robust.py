@@ -129,6 +129,57 @@ def main() -> int:
         code, body = call("/api/rooms")
         ok("仍然 200", code == 200, code)
 
+        print("[6] 坏配置必须在卡片上写得出来（不能只是一张空卡片）")
+        # 以前 `_room_cfg_cached` 解析失败就默默 `cfg = {}`：位置在、名字空、
+        # 状态是「已停止」—— 和「用户自己建的空房间」长得一模一样。
+        # 用户只会说「机器人又不工作了」，而原因就写在它自己的 config.yaml 里。
+        code, body = call("/api/rooms")
+        rows = {}
+        try:
+            rows = {r["room_id"]: r for r in (json.loads(body).get("rooms") or [])}
+        except Exception:  # noqa: BLE001
+            pass
+        ok("房间列表里有 config_error / status_note 字段",
+           bool(rows) and all("config_error" in r for r in rows.values()),
+           sorted(rows)[:3])
+        for rid in ("2222222222", "5555555555"):
+            r = rows.get(rid) or {}
+            ok(f"{rid} 的 config_error 非空", bool(r.get("config_error")),
+               (r.get("config_error") or "")[:70])
+            ok(f"{rid} 的 status_note 说明配置读不出来",
+               "配置读不出来" in (r.get("status_note") or ""),
+               (r.get("status_note") or "")[:70])
+        # 正常房间不能被误报
+        good = rows.get("4444444444") or {}
+        ok("正常房间没有 config_error", not good.get("config_error"),
+           good.get("config_error"))
+
+        print("[7] 语义/类型错误（yaml 本身合法）也要报出来")
+        # `_room_cfg_cached` 现在顺手跑一次完整校验（结果跟着同一个 mtime+size
+        # 缓存），所以 `anchor_uid: abc`、`port: 70000` 这种「yaml 解得出、
+        # 但 load_config 会拒」的配置也必须挂在卡片上。
+        import yaml as _y2
+        ex2 = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+        for rid, mutate, marker in (
+                ("6666666666", lambda t: t.replace("anchor_uid: 0", "anchor_uid: abc"),
+                 "anchor_uid"),
+                ("7777777777", lambda t: t.replace("port: 19810", "port: 70000"),
+                 "端口"),
+        ):
+            d = tmp / "rooms" / rid
+            (d / "data").mkdir(parents=True)
+            (d / "config.yaml").write_text(mutate(ex2), encoding="utf-8")
+        srv._ROOM_CFG_CACHE.clear()
+        code, body = call("/api/rooms")
+        rows2 = {}
+        try:
+            rows2 = {r["room_id"]: r for r in (json.loads(body).get("rooms") or [])}
+        except Exception:  # noqa: BLE001
+            pass
+        for rid, marker in (("6666666666", "anchor_uid"), ("7777777777", "65535")):
+            err = (rows2.get(rid) or {}).get("config_error") or ""
+            ok(f"{rid} 的类型/范围错误被指出（含 {marker}）", marker in err, err[:80])
+
         server.should_exit = True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

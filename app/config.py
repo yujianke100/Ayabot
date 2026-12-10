@@ -1198,9 +1198,35 @@ DEFAULT_ROOMS_DIR = "rooms"
 HEARTBEAT_FILE = "bot_status.json"
 
 
+#: `get_room_path` 的绝对路径解析缓存。
+#: Windows 上 `Path.resolve()` 每次都要 `nt._getfinalpathname`（每个路径分量一次
+#: 系统调用）—— 实测 `/api/rooms` 里 1240 次 resolve 占了整次请求 **63%** 的时间
+#: （6 个房间 26ms/次里 16ms 是它）。房间数是固定的，这个解析结果一辈子不会变。
+#: 只缓存**绝对路径**：相对路径依赖 cwd，cwd 可能变。
+_ROOM_BASE_CACHE: dict[str, Path] = {}
+_ROOM_BASE_CACHE_MAX = 64
+
+
+def _resolved_base(base_dir: str | Path | None) -> Path:
+    """把 rooms 根的父目录解析成绝对路径（带缓存）。"""
+    raw = base_dir if base_dir is not None else "."
+    p0 = Path(raw)
+    if not p0.is_absolute():
+        return p0.resolve()          # 相对路径不能缓存（依赖 cwd）
+    key = str(raw)
+    hit = _ROOM_BASE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    resolved = p0.resolve()
+    if len(_ROOM_BASE_CACHE) >= _ROOM_BASE_CACHE_MAX:
+        _ROOM_BASE_CACHE.clear()
+    _ROOM_BASE_CACHE[key] = resolved
+    return resolved
+
+
 def get_room_path(room_id: str | int, base_dir: str | Path | None = None) -> Path:
     """返回房间目录路径: <base_dir>/rooms/<room_id>/"""
-    base = Path(base_dir or ".").resolve()
+    base = _resolved_base(base_dir)
     return base / DEFAULT_ROOMS_DIR / str(room_id)
 
 

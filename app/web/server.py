@@ -40,8 +40,8 @@ import uvicorn
 from bilibili_api import live
 
 from app import tzutil
-from app.config import (ConfigError, DEFAULT_ROOMS_DIR, atomic_write_text, norm_path,
-                        yaml_load_text)
+from app.config import (ConfigError, DEFAULT_ROOMS_DIR, atomic_write_text, load_config,
+                        norm_path, yaml_load_text)
 from app.danmaku_xml import MAX_XML_BYTES as _MAX_XML_BYTES
 from app.process_manager import start_room, stop_room, restart_room, room_status, clean_room, clean_room_async, set_rooms_base_dir, start_room_async, stop_room_async, restart_room_async, start_periodic_log_cleanup, register_periodic_task, cleanup_all_stale_pidfiles, last_exit_code
 from app.version import get_version, get_version_display
@@ -81,6 +81,9 @@ _HTTP_PORT = int(os.environ.get("AYABOT_PORT", "19810"))
 _DB_PATH = "data/bot.db"
 # 房间库路径缓存：f"{rooms根目录}|{room_id}" → (config.yaml mtime, size, Path)
 _ROOM_DB_PATH_CACHE: dict[str, tuple[float, int, Path]] = {}
+#: 房间库路径缓存的条数上限。键是 (房间目录, config mtime, config size)，
+#: 每次保存 config.yaml 都会产生新键 —— 不封顶的话常驻服务会一直涨。
+_ROOM_DB_PATH_CACHE_MAX = 512
 
 # LLM 配置（可变引用，webui 可保存更新）
 _LLM_CONFIG_DICT: dict[str, Any] = {}
@@ -187,8 +190,8 @@ def _save_room_states() -> None:
         for r in rooms:
             rid = r["room_id"]
             states[rid] = room_status(rid) == "running"
-        Path(_ROOMS_BASE_DIR).resolve().joinpath(_ROOM_STATES_PATH).parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(Path(_ROOMS_BASE_DIR).resolve().joinpath(_ROOM_STATES_PATH),
+        _base().joinpath(_ROOM_STATES_PATH).parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(_base().joinpath(_ROOM_STATES_PATH),
                           json.dumps(states, ensure_ascii=False))
     except Exception as exc:
         logger.warning("save room states failed: %s", exc)
@@ -210,7 +213,7 @@ def _load_room_states() -> dict[str, bool]:
     机器人已经起来了、接口却回 500「启动失败」，用户再点一次就多一个 Bot。
     """
     try:
-        p = Path(_ROOMS_BASE_DIR).resolve() / _ROOM_STATES_PATH
+        p = _base() / _ROOM_STATES_PATH
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
@@ -230,7 +233,7 @@ _DESIRED_STATES_PATH = "data/desired_states.json"
 
 
 def _desired_path() -> Path:
-    return Path(_ROOMS_BASE_DIR).resolve() / _DESIRED_STATES_PATH
+    return _base() / _DESIRED_STATES_PATH
 
 
 def _load_desired_states() -> dict[str, bool]:
@@ -289,7 +292,7 @@ def _bootstrap_desired_from_heartbeats() -> dict[str, bool]:
     try:
         from app.config import DEFAULT_ROOMS_DIR  # noqa: PLC0415
 
-        base = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+        base = _base() / DEFAULT_ROOMS_DIR
         if not base.exists():
             return {}
         for d in sorted(base.iterdir()):
@@ -311,7 +314,7 @@ def _bootstrap_desired_from_heartbeats() -> dict[str, bool]:
 def _load_tray_running_rooms() -> list[str]:
     """读取旧托盘版退出时写的 running_rooms.json（升级迁移用）。"""
     try:
-        p = Path(_ROOMS_BASE_DIR).resolve() / "running_rooms.json"
+        p = _base() / "running_rooms.json"
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, list):
@@ -413,7 +416,7 @@ def _room_data_file(room_id: str, name: str) -> Path:
     try:
         return _room_db_path(room_id).parent / name
     except Exception:  # noqa: BLE001 - 配置坏掉时退回默认目录
-        return Path(_ROOMS_BASE_DIR).resolve() / "rooms" / room_id / "data" / name
+        return _base() / "rooms" / room_id / "data" / name
 
 
 def _read_room_json(room_id: str, name: str) -> dict:
@@ -425,7 +428,7 @@ def _read_room_json(room_id: str, name: str) -> dict:
     配置本身半好半坏时两者可能不是同一个目录，用户就看不到原因了。
     """
     for path in (_room_data_file(room_id, name),
-                 Path(_ROOMS_BASE_DIR).resolve() / "rooms" / room_id / "data" / name):
+                 _base() / "rooms" / room_id / "data" / name):
         try:
             if path.exists():
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -499,7 +502,7 @@ def init_app(config: Any = None, config_path: str = "config.yaml") -> None:
 
     # 初始化图片代理缓存目录
     global _IMAGE_CACHE_DIR
-    _IMAGE_CACHE_DIR = str(Path(_ROOMS_BASE_DIR).resolve() / "data/cache/images")
+    _IMAGE_CACHE_DIR = str(_base() / "data/cache/images")
     Path(_IMAGE_CACHE_DIR).mkdir(parents=True, exist_ok=True)
     _clean_expired_cache()
     logger.info("image proxy cache dir: %s", _IMAGE_CACHE_DIR)
@@ -554,6 +557,51 @@ def _fallback_read_config() -> None:
 
 app = FastAPI(title="BiliRobot Manager")
 
+
+#: 数据目录写不进时的统一说明。**这是真实用户会遇到的事**：
+#: 把 exe 放在 `C:\Program Files\...` 或某个受保护目录，平时一切正常，
+#: 直到他改密码 / 删账号 / 保存模板 —— 那时后端抛 PermissionError，
+#: FastAPI 默认回一句 `Internal Server Error`，用户完全不知道发生了什么，
+#: 只会说「点了没反应 / 报错了」。
+def _disk_error_hint(exc: BaseException) -> str:
+    """把「写盘失败」翻译成用户能照着做的话。"""
+    errno = getattr(exc, "errno", None)
+    if isinstance(exc, PermissionError) or errno in (13, 5):
+        return ("数据目录**不可写**。最常见的原因：程序放在 Program Files 这类"
+                "受保护目录、文件被杀毒/安全软件锁住、或目录权限被改过。"
+                "请把 Ayabot 整个目录移到你确定能写的路径（例如 D:\\Ayabot，"
+                "或桌面上新建的文件夹），再重新打开；实在要装在原处，"
+                "就右键 exe「以管理员身份运行」。")
+    if errno == 28:
+        return ("磁盘**已满**，写不进去。请清理磁盘（尤其是程序所在的分区）后重试；"
+                "房间数据在 程序目录\\rooms\\<房间号>\\data\\bot.db。")
+    if isinstance(exc, OSError):
+        return (f"写入失败（{exc}）。如果反复出现，请检查磁盘空间、"
+                f"目录权限，以及是否有安全软件正在锁文件。")
+    return f"写入失败：{exc}"
+
+
+@app.exception_handler(PermissionError)
+async def _handle_permission_error(request: Request, exc: PermissionError):
+    """任何接口里漏网的 PermissionError 都要说清「为什么、怎么办」。
+
+    各接口自己 catch 的是**预期内**的错误；这一层兜的是「程序装在只读目录」
+    这种**装完才发现**的环境问题 —— 它可能发生在任何一个写盘的地方
+    （users.json / 模板 / 房间配置 / 凭据 / 日志）。
+    """
+    logger.error("写盘被拒绝：%s %s -> %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        {"error": f"保存失败：{_disk_error_hint(exc)}", "hint": "disk_not_writable"},
+        status_code=500)
+
+
+@app.exception_handler(OSError)
+async def _handle_os_error(request: Request, exc: OSError):
+    """磁盘满 / 句柄耗尽 / 路径过长 之类的系统级写入失败。"""
+    logger.error("系统级写盘失败：%s %s -> %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        {"error": _disk_error_hint(exc), "hint": "os_error"}, status_code=500)
+
 # ══════════════════════════════════════════════════════════════════
 #  Auth
 # ══════════════════════════════════════════════════════════════════
@@ -604,7 +652,7 @@ def _load_users() -> dict:
     打错误日志、并置 `_USERS_CORRUPT` 阻止重建默认账号。
     """
     global _USERS_CORRUPT
-    p = Path(_ROOMS_BASE_DIR).resolve() / _AUTH_CONFIG_PATH
+    p = _base() / _AUTH_CONFIG_PATH
     if p.exists():
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
@@ -624,14 +672,14 @@ def _load_users() -> dict:
                 logger.error("users.json 解析失败（%s），且备份失败；不重建默认账号。", exc)
             return {}
     # Migrate old auth/users.json if present
-    old_p = Path(_ROOMS_BASE_DIR).resolve() / "auth" / "users.json"
+    old_p = _base() / "auth" / "users.json"
     if old_p.exists():
         return _migrate_old_users(old_p, {})
     return {}
 
 
 def _save_users(users: dict) -> None:
-    p = Path(_ROOMS_BASE_DIR).resolve() / _AUTH_CONFIG_PATH
+    p = _base() / _AUTH_CONFIG_PATH
     p.parent.mkdir(parents=True, exist_ok=True)
     # Strip plain-text passwords for safety, keep only password_hash
     clean = {}
@@ -753,7 +801,7 @@ def _live_users() -> dict | None:
         同样要读这个文件 —— 等于把可恢复的抖动放大成全员锁死。
         这时沿用 session 里的快照（下一个请求若是真的删了账号，照样会命中）。
     """
-    p = Path(_ROOMS_BASE_DIR).resolve() / _AUTH_CONFIG_PATH
+    p = _base() / _AUTH_CONFIG_PATH
     try:
         st = p.stat()
     except OSError:
@@ -1098,7 +1146,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _gift_price_file() -> Path:
-    return Path(_ROOMS_BASE_DIR).resolve() / _GIFT_PRICE_PATH
+    return _base() / _GIFT_PRICE_PATH
 
 
 def _load_gift_prices_from_disk() -> dict[str, tuple[int, str]]:
@@ -1316,7 +1364,7 @@ def _get_db(allow_room_fallback: bool = True) -> sqlite3.Connection:
 def _first_room_db_path() -> Optional[Path]:
     """第一个真正有数据的房间库（读遗留接口时的退化目标）。"""
     try:
-        base = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+        base = _base() / DEFAULT_ROOMS_DIR
         if not base.exists():
             return None
         for d in sorted(base.iterdir()):
@@ -2800,7 +2848,7 @@ _TEMPLATES_PATH: str = "data/templates.json"
 
 
 def _load_templates() -> dict:
-    p = Path(_ROOMS_BASE_DIR).resolve() / _TEMPLATES_PATH
+    p = _base() / _TEMPLATES_PATH
     if p.exists():
         try:
             return json.loads(p.read_text(encoding="utf-8"))
@@ -2810,7 +2858,7 @@ def _load_templates() -> dict:
 
 
 def _save_templates(data: dict) -> None:
-    p = Path(_ROOMS_BASE_DIR).resolve() / _TEMPLATES_PATH
+    p = _base() / _TEMPLATES_PATH
     p.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(p, json.dumps(data, ensure_ascii=False, indent=2))
 
@@ -2947,7 +2995,7 @@ def _apply_general_to_rooms(body: dict, old_global: dict | None = None
     changes = _flat_leaf_changes(old_global or {}, body)
     if not changes:
         return [], [], []
-    rooms_dir = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+    rooms_dir = _base() / DEFAULT_ROOMS_DIR
     if not rooms_dir.exists():
         return [], [], []
     applied: list[str] = []
@@ -3963,6 +4011,27 @@ async def api_update_changelog(version: str = ""):
 
 _ROOMS_BASE_DIR: str = "."  # 由 init_app 设置
 
+#: `_ROOMS_BASE_DIR` 的绝对路径解析缓存（键 = 原始字符串值）。
+#: Windows 上 `Path.resolve()` 走 `nt._getfinalpathname`（每个路径分量一次系统调用），
+#: 而它在这个文件里出现了 50+ 次、`/api/rooms` 每个房间都要走几遍 ——
+#: 实测 6 个房间一次请求 26ms，其中 **16ms 是 resolve**。
+#: 房间根目录一辈子不会变，但测试/多实例会改 `_ROOMS_BASE_DIR`，
+#: 所以按「原始字符串」做键：值一变自然失效。
+_ROOMS_BASE_RESOLVED: dict[str, Path] = {}
+
+
+def _base() -> Path:
+    """返回 `_ROOMS_BASE_DIR` 的绝对路径（带缓存）。**热路径一律用它。**"""
+    raw = str(_ROOMS_BASE_DIR)
+    hit = _ROOMS_BASE_RESOLVED.get(raw)
+    if hit is not None:
+        return hit
+    resolved = Path(raw).resolve()
+    if len(_ROOMS_BASE_RESOLVED) >= 8:
+        _ROOMS_BASE_RESOLVED.clear()
+    _ROOMS_BASE_RESOLVED[raw] = resolved
+    return resolved
+
 
 async def _resolve_room_id(anchor_uid: int) -> int:
     """通过 B站 API 从主播 UID 查询直播间号."""
@@ -3994,32 +4063,57 @@ _ROOM_CFG_CACHE: dict[tuple[str, int, int], dict] = {}
 _ROOM_CFG_CACHE_MAX = 200
 
 
-def _room_cfg_cached(cfg_path: Path) -> dict:
-    """按 (路径, mtime_ns, size) 缓存房间配置的解析结果，失败时返回空 dict。"""
+def _room_cfg_cached(cfg_path: Path) -> tuple[dict, str]:
+    """按 (路径, mtime_ns, size) 缓存房间配置的解析结果。
+
+    返回 `(cfg, error)`。`error` 非空表示这份配置**读不出来**（YAML 语法错、
+    根节点不是键值对、文件读不了）。以前这里默默 `cfg = {}`：
+    房间列表里那张卡片就变成「名字空的、停着的普通房间」，用户完全看不出
+    是这个房间的配置坏了 —— 他只会说「机器人又不工作了」。
+    （`_room_cfg_cached` 自己不能抛：一个坏房间不该让整页列表 500。）
+    """
     try:
         st = cfg_path.stat()
-    except OSError:
-        return {}
+    except OSError as exc:
+        return {}, f"读不到配置：{exc}"
     key = (str(cfg_path), st.st_mtime_ns, st.st_size)
     hit = _ROOM_CFG_CACHE.get(key)
     if hit is not None:
         return hit
     try:
-        cfg = _cfg_dict(yaml_load_text(cfg_path.read_text(encoding="utf-8")))
-    except Exception:  # noqa: BLE001 - 配置坏掉时不该让房间列表整页 500
-        cfg = {}
+        raw = yaml_load_text(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 - 配置坏掉时不该让房间列表整页 500
+        result = ({}, f"配置文件有语法错误：{exc}"[:300])
+    else:
+        if raw is None:
+            result = ({}, "配置文件是空的")          # 空文件：load 得到 None
+        elif not isinstance(raw, dict):
+            result = ({}, f"配置文件顶层必须是键值对，当前是 {type(raw).__name__}")
+        else:
+            # 语法对了不代表能用（`anchor_uid: abc`、端口 70000、缺必填项…）。
+            # 这里**顺手做一次完整校验**：结果跟着同一个 (mtime, size) 缓存，
+            # 所以只在配置真的改过之后付一次代价，不是每个请求都付。
+            # 不这么做的话，卡片上什么都看不出来 —— 用户只能点「启动」才知道
+            # 是配置写错了，而他往往不会去点。
+            try:
+                load_config(str(cfg_path))
+                result = (_cfg_dict(raw), "")
+            except ConfigError as exc:
+                result = (_cfg_dict(raw), str(exc)[:300])
+            except Exception as exc:  # noqa: BLE001
+                result = (_cfg_dict(raw), f"配置校验失败：{exc}"[:300])
     if len(_ROOM_CFG_CACHE) >= _ROOM_CFG_CACHE_MAX:
         # 只留最近的一批：房间被删/改过很多次时旧键会一直留着
         for k in list(_ROOM_CFG_CACHE)[: _ROOM_CFG_CACHE_MAX // 2]:
             _ROOM_CFG_CACHE.pop(k, None)
-    _ROOM_CFG_CACHE[key] = cfg
-    return cfg
+    _ROOM_CFG_CACHE[key] = result
+    return result
 
 
 def _list_rooms_from_disk() -> list[dict[str, Any]]:
     """扫描 rooms/ 目录列出所有房间."""
     from app.config import DEFAULT_ROOMS_DIR
-    base = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+    base = _base() / DEFAULT_ROOMS_DIR
     if not base.exists():
         return []
     rooms: list[dict[str, Any]] = []
@@ -4031,7 +4125,7 @@ def _list_rooms_from_disk() -> list[dict[str, Any]]:
         if not cfg_path.exists():
             continue
         # 读取关键信息（按 mtime+size 缓存，别每个请求都重新解析 YAML）
-        cfg = _room_cfg_cached(cfg_path)
+        cfg, cfg_err = _room_cfg_cached(cfg_path)
         rooms.append({
             "room_id": room_id,
             "anchor_uid": cfg.get("anchor_uid", 0),
@@ -4042,6 +4136,8 @@ def _list_rooms_from_disk() -> list[dict[str, Any]]:
             "account_uid": cfg.get("account_uid", ""),
             "account_nick": "",
             "room_name": cfg.get("room_name", ""),
+            # 非空 = 这份配置读不出来，界面必须让用户看见（否则只是一张空卡片）
+            "config_error": cfg_err,
         })
     return rooms
 
@@ -4381,7 +4477,12 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
                 drift.append("room_display_id")
             if drift:
                 r["config_drift"] = {"fields": drift}
-        if r.get("status") == "running" and r["auth_status"] == "needs_login":
+        # 配置读不出来 → 必须挂在卡片上，不能只是一张「名字空、停着」的房间。
+        # 用户看到空白卡片只会说「机器人又不工作了」，而真正原因（YAML 语法错 /
+        # 顶层不是键值对 / 空文件）就摆在 `rooms/<id>/config.yaml` 里。
+        if r.get("config_error"):
+            r["status_note"] = f"配置读不出来（{r['config_error']}）"
+        elif r.get("status") == "running" and r["auth_status"] == "needs_login":
             r["status_note"] = "运行中（等待重新登录）"
         elif r.get("status") == "running" and r.get("stale_heartbeat"):
             r["status_note"] = f"运行中但已 {r['stale_heartbeat']} 秒没有心跳（可能已经卡死）"
@@ -4584,7 +4685,7 @@ def _backup_before_room_delete(room_id: str) -> tuple[str, str]:
                     f"{_DELETED_ROOM_MAX_BYTES // 1048576} MB，未备份")
 
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    dest_dir = Path(_ROOMS_BASE_DIR).resolve() / _DELETED_ROOMS_DIR / f"{room_id}_{stamp}"
+    dest_dir = _base() / _DELETED_ROOMS_DIR / f"{room_id}_{stamp}"
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
         # 用 SQLite 的 backup()（一致性快照）而不是 copy2：Bot 刚停，
@@ -4618,7 +4719,7 @@ def _backup_before_room_delete(room_id: str) -> tuple[str, str]:
     # 等于先按房间号排 —— 新建 1900002004_... 会排在旧的 99xxxxxx_... 前面，
     # 于是「刚存好的备份」反而被当成最旧的删掉（实测：备份刚写完就没了）。
     try:
-        base = Path(_ROOMS_BASE_DIR).resolve() / _DELETED_ROOMS_DIR
+        base = _base() / _DELETED_ROOMS_DIR
         dirs = [d for d in base.iterdir() if d.is_dir()]
         dirs.sort(key=lambda d: d.stat().st_mtime)
         for d in dirs[:-_DELETED_ROOMS_KEEP]:
@@ -4641,7 +4742,7 @@ async def api_delete_room(room_id: str):
     _save_room_states()
 
     # 删除目录（再校验一次：这是唯一一处会 rmtree 用户数据的代码）
-    rooms_root = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+    rooms_root = _base() / DEFAULT_ROOMS_DIR
     room_dir = _safe_subdir(rooms_root, str(room_id))
     if room_dir is None:
         return JSONResponse({"error": "invalid room id"}, status_code=400)
@@ -5123,7 +5224,7 @@ _ACCOUNTS_DIR: str = "accounts"
 
 
 def _get_account_dir(uid: str) -> Path:
-    base = Path(_ROOMS_BASE_DIR).resolve() / _ACCOUNTS_DIR
+    base = _base() / _ACCOUNTS_DIR
     safe = _safe_subdir(base, str(uid))
     if safe is None:
         # 调用方要么已经过中间件校验，要么是内部常量；
@@ -5134,7 +5235,7 @@ def _get_account_dir(uid: str) -> Path:
 
 def _list_accounts() -> list[dict[str, Any]]:
     """扫描 accounts/ 目录列出所有已登录 B站 账号."""
-    base = Path(_ROOMS_BASE_DIR).resolve() / _ACCOUNTS_DIR
+    base = _base() / _ACCOUNTS_DIR
     if not base.exists():
         return []
     accounts: list[dict[str, Any]] = []
@@ -5164,7 +5265,7 @@ def _list_accounts() -> list[dict[str, Any]]:
 def _get_account_rooms(uid: str) -> list[dict[str, Any]]:
     """返回指定 B站 账号关联了哪些房间."""
     linked: list[dict[str, Any]] = []
-    rooms_dir = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+    rooms_dir = _base() / DEFAULT_ROOMS_DIR
     if not rooms_dir.exists():
         return linked
     for d in sorted(rooms_dir.iterdir()):
@@ -5445,7 +5546,7 @@ async def api_delete_account(uid: str):
     import shutil  # noqa: PLC0415
 
     # 先解除所有房间的关联
-    rooms_dir = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+    rooms_dir = _base() / DEFAULT_ROOMS_DIR
     if rooms_dir.exists():
         for d in rooms_dir.iterdir():
             if not d.is_dir():
@@ -5584,7 +5685,12 @@ def _room_db_path(room_id: str) -> Path:
     room_dir = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR)
     # 缓存键要带上 rooms 根目录：测试/多实例会把 _ROOMS_BASE_DIR 换掉，
     # 只按 room_id 缓存会串到另一个根目录下的同名房间。
-    cache_key = f"{Path(_ROOMS_BASE_DIR).resolve()}|{room_id}"
+    #
+    # **不要在这里 `Path(...).resolve()`**：Windows 上每次 resolve 都是一次
+    # `nt._getfinalpathname` 系统调用，而 `_read_room_json` / `_read_crash_info`
+    # 每条都要走这里 → 一个房间一屏就 resolve 几十次。
+    # 用 `room_dir` 的字符串（它已经是 `get_room_path` 解析过的绝对路径）当键。
+    cache_key = f"{room_dir.parent}|{room_id}"
     cfg_path = room_dir / "config.yaml"
     try:
         st = cfg_path.stat()
@@ -5594,6 +5700,9 @@ def _room_db_path(room_id: str) -> Path:
     cached = _ROOM_DB_PATH_CACHE.get(cache_key)
     if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
         return cached[2]
+    # 上限必须有：房间删了重建、或 config.yaml 被反复保存，键按
+    # (房间目录, mtime, size) 组合增长 —— 常驻几个月的服务会慢慢攒下去。
+    # 房间数是有限的，留几百条足够命中。
 
     rel = "data/bot.db"
     try:
@@ -5607,6 +5716,8 @@ def _room_db_path(room_id: str) -> Path:
     p = Path(rel)
     if not p.is_absolute():
         p = room_dir / p
+    if len(_ROOM_DB_PATH_CACHE) >= _ROOM_DB_PATH_CACHE_MAX:
+        _ROOM_DB_PATH_CACHE.clear()
     _ROOM_DB_PATH_CACHE[cache_key] = (st.st_mtime, st.st_size, p)
     return p
 

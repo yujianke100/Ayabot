@@ -234,18 +234,27 @@ def main() -> int:
         # delay 要小：同步版重请求约 200ms，晚发 20ms → 重叠约 180ms，阻塞才暴露得出来
         heavy_rooms, light_rooms = measure("/api/rooms", "/api/rooms(61 个房间)",
                                            delay=0.02)
-        ok(f"/api/rooms 期间 /api/time 仍在 {light_rooms*1000:.0f}ms 内返回（< 300ms）",
-           light_rooms < 0.3, f"{light_rooms*1000:.0f}ms")
+        # 阈值要**跟着重请求自己走**，不能写死一个绝对毫秒数：
+        # 接口越修越快，写死的 300ms 会先变成平凡真、再变成假红（实测：
+        # 60 房间优化到 53ms 后，同步版只拖 34ms，`> 100ms` 的断言直接失败）。
+        ok(f"/api/rooms 期间 /api/time 只用了重请求耗时的 "
+           f"{light_rooms/max(heavy_rooms,1e-9)*100:.1f}%（< 20%）",
+           light_rooms < max(heavy_rooms * 0.2, 0.02),
+           f"轻 {light_rooms*1000:.0f}ms / 重 {heavy_rooms*1000:.0f}ms")
 
         # 反向验证：把 to_thread 换回同步，必须复现阻塞 —— 否则上面那条断言
         # 只是「请求很快」，没证明「没有卡住循环」。
         srv.asyncio.to_thread = _inline  # type: ignore[assignment]
         try:
-            _, light_rooms_sync = measure("/api/rooms", "/api/rooms(同步)", delay=0.02)
+            heavy_rooms_sync, light_rooms_sync = measure(
+                "/api/rooms", "/api/rooms(同步)", delay=0.02)
         finally:
             srv.asyncio.to_thread = real_to_thread  # type: ignore[assignment]
-        ok(f"同步调用时轻请求被明显拖慢（{light_rooms_sync*1000:.0f}ms，应 > 100ms）",
-           light_rooms_sync > 0.1, f"{light_rooms_sync*1000:.0f}ms")
+        # 同步版必须被拖到「和重请求同一量级」——同样是相对判据。
+        ok(f"同步调用时轻请求被拖到重请求的 "
+           f"{light_rooms_sync/max(heavy_rooms_sync,1e-9)*100:.0f}%（应 > 40%）",
+           light_rooms_sync > heavy_rooms_sync * 0.4,
+           f"轻 {light_rooms_sync*1000:.0f}ms / 重 {heavy_rooms_sync*1000:.0f}ms")
         print(f"  → 对比：{light_rooms*1000:.0f}ms（线程） vs "
               f"{light_rooms_sync*1000:.0f}ms（同步）")
 
