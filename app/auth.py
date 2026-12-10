@@ -37,7 +37,17 @@ _REFRESH_GRACE_SECONDS = 90.0
 
 
 class CredentialError(RuntimeError):
-    """凭证不可用且配置为不等待登录时抛出。"""
+    """凭证不可用且配置为不等待登录时抛出。
+
+    `user_facing = True` 让上层（`_write_bot_error`）知道**这条消息本身
+    就是给用户看的一句话**，不要再拼 traceback 尾巴 ——
+    traceback 的最后三行是源码片段（`f"{reason}。请到 WebUI..."`、`raise CredentialError(`、
+    `)`），拼上去用户看到的是
+    `CredentialError: … | f"{reason}…" / ) / app.auth.CredentialError: …`，
+    同一条消息重复两遍还夹着源码行。
+    """
+
+    user_facing = True
 
 
 def _credential_fingerprint(cred: Optional[Credential]) -> tuple:
@@ -115,6 +125,28 @@ class AuthManager:
             self.logger.info("credential restored")
         self.write_status(STATUS_OK, "")
 
+    def write_error(self, reason: str) -> None:
+        """机器人异常退出时写状态 —— 但**不许覆盖「等待重新登录」**。
+
+        凭证失效 → `prepare_credential()` 写 `needs_login` → 之后任何异常
+        （`wait_for_relogin()` 里读文件失败、刷新循环里的意外、`CredentialError`
+        的 fail-fast 分支）都会走到这里。以前这里无条件 `write_status("error")`，
+        于是 `auth_status.json` 从 `needs_login` 变成 `error`：
+
+          - WebUI 的红条只认 `needs_login`（`v-if="r.auth_status === 'needs_login'"`）
+            → **引导重新扫码的提示整块消失**；
+          - 用户只剩一句「机器人异常退出：…」，也就是「打开的时候报个错，
+            而不是引导我重新登录」；
+          - 账号管理页那个「扫码恢复」的入口也不再被高亮。
+
+        凭证本来就没好，这时候报「异常退出」既没用又误导 —— 保留 needs_login
+        和原来那条原因，让用户继续看到「请重新扫码」。
+        """
+        if self._status == STATUS_NEEDS_LOGIN and self._reason:
+            self.write_status(STATUS_NEEDS_LOGIN, self._reason)
+            return
+        self.write_status(STATUS_ERROR, reason)
+
     @property
     def status(self) -> str:
         """当前状态（**内存值**，不读磁盘）。
@@ -181,12 +213,16 @@ class AuthManager:
             if credential is not None
             else "未找到 B站 登录凭证"
         )
-        self.mark_needs_login(reason)
+        # 界面上的红条正文取的就是这句 `reason`（`auth_status.json` 的 reason 字段）。
+        # 以前 fail-fast 分支只写短句、把「去哪儿扫码」留在抛出的异常消息里 ——
+        # 结果界面上写着「凭证已失效」，用户在页面上找不到下一步该做什么。
+        reason_actionable = (
+            f"{reason}。请到 WebUI「用户管理 → B站账号」扫码登录后重启房间。"
+        )
+        self.mark_needs_login(reason_actionable)
 
         if not self.config.auth.wait_for_login:
-            raise CredentialError(
-                f"{reason}。请到 WebUI「用户管理 → B站账号」扫码登录后重启房间。"
-            )
+            raise CredentialError(reason_actionable)
 
         self.logger.warning(
             "%s — 房间保持运行，等待扫码登录（WebUI → 用户管理 → B站账号）", reason

@@ -300,13 +300,26 @@ def _write_bot_error(data_dir: Path, exc: BaseException) -> None:
 
     只留异常类型、消息和 traceback 最后三行 —— 完整堆栈在日志里，这里要的是
     用户在界面上能一眼看懂的一句话。
+
+    **但「给人看的异常」不许拼 traceback**：`CredentialError` 的消息本身就是
+    一句完整的话（「未找到 B站 登录凭证。请到 WebUI「用户管理 → B站账号」扫码登录…」），
+    拼上栈尾之后实测长这样：
+
+        CredentialError: 未找到 B站 登录凭证。请到 WebUI…扫码登录后重启房间。
+        | f"{reason}。请到 WebUI「用户管理 → B站账号」扫码登录后重启房间。"
+        / ) / app.auth.CredentialError: 未找到 B站 登录凭证。请到…
+
+    同一条消息重复两遍，中间夹着源码行。`user_facing = True` 的异常只取消息。
     """
     try:
         import traceback
 
-        tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        tail = " / ".join(ln.strip() for ln in tb.strip().splitlines()[-3:])
-        detail = f"{type(exc).__name__}: {exc} | {tail}"[:280]
+        if getattr(exc, "user_facing", False):
+            detail = f"{exc}"[:280]
+        else:
+            tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            tail = " / ".join(ln.strip() for ln in tb.strip().splitlines()[-3:])
+            detail = f"{type(exc).__name__}: {exc} | {tail}"[:280]
         data_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_state(
             data_dir / "bot_error.json",
@@ -432,7 +445,9 @@ async def start_bot_in_process(room_id: str) -> bool:
             # 任何异常都不能让同进程 Bot 静默消失（Windows 冻结模式主要崩溃点）
             logger.error("room %s bot task crashed: %s", room_id, exc, exc_info=True)
             try:
-                auth.write_status("error", f"机器人异常退出：{exc}"[:300])
+                # 用 `write_error` 而不是 `write_status("error")`：凭证正在等扫码时
+                # 不许把 needs_login 覆盖成 error，否则界面上「请重新扫码」整块消失。
+                auth.write_error(f"机器人异常退出：{exc}"[:300])
             except Exception:  # noqa: BLE001
                 pass
             # 把「为什么退出」留给守护进程展示。守护进程只看到 status!=running，
@@ -676,6 +691,16 @@ def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024) -> str:
 
     子进程崩在 `load_config` 里时，bot.log 只有一行可读的 `[ERROR] ...`；
     把那一行返回给用户，比「启动失败，请查看日志」有用得多。
+
+    **没有 `[ERROR]` 行时退回「最后一行非空输出」**。子进程可能有三种死法而
+    一行 ERROR 都不留：
+
+      - 解释器层面就死了（`No module named 'app'`、DLL 缺失、venv 被删）；
+      - 抛了没人接的异常，最后一行是 `SomeError: 原因`（traceback 的末行）；
+      - `os._exit()` / 被信号杀掉，只剩半行。
+
+    以前这三种情况一律返回空串，用户看到的就是
+    「启动失败：进程启动后立即退出（exit=1）」—— 一个只有退出码、没有任何线索的报错。
     """
     try:
         if not path.exists():
@@ -685,7 +710,8 @@ def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024) -> str:
             if size > max_bytes:
                 fh.seek(size - max_bytes)
             text = fh.read().decode("utf-8", errors="replace")
-        for line in reversed(text.splitlines()):
+        lines = text.splitlines()
+        for line in reversed(lines):
             if "[ERROR]" in line or "[CRITICAL]" in line:
                 # 去掉时间戳前缀，保留人话部分
                 idx = line.find("] ")
@@ -695,6 +721,15 @@ def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024) -> str:
                     if text_part.startswith(prefix):
                         text_part = text_part[len(prefix):]
                 return text_part[:400]
+        # 没有 ERROR 行：最后一行非空内容通常就是异常消息本身
+        for line in reversed(lines):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            # 纯分隔符 / 进度点之类没有信息量的行跳过
+            if set(stripped) <= set("-=*_ .#"):
+                continue
+            return stripped[:400]
     except Exception:  # noqa: BLE001
         pass
     return ""

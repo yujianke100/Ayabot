@@ -4539,6 +4539,14 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
             r["status_note"] = f"配置读不出来（{r['config_error']}）"
         elif r.get("status") == "running" and r["auth_status"] == "needs_login":
             r["status_note"] = "运行中（等待重新登录）"
+        # **没在跑 + 凭证失效**：这是「打开软件时凭证已经过期」最常见的样子。
+        # 以前这个组合 `status_note` 保持 None，卡片上只写「已停止」——
+        # 用户看到的是「机器人没起来」，而真正原因（要去扫码）藏在另一个字段里，
+        # 只有点开详情才会看见。现在直接写在卡片上。
+        elif r["auth_status"] == "needs_login":
+            r["status_note"] = "未启动：需要重新登录 B站账号（用户管理 → B站账号）"
+        elif r["auth_status"] == "error":
+            r["status_note"] = "已停止：上次运行异常退出，详情见该房间日志"
         elif r.get("status") == "running" and r.get("stale_heartbeat"):
             r["status_note"] = f"运行中但已 {r['stale_heartbeat']} 秒没有心跳（可能已经卡死）"
         elif r.get("status") == "running" and r.get("config_drift"):

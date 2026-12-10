@@ -180,6 +180,45 @@ def main() -> int:
             err = (rows2.get(rid) or {}).get("config_error") or ""
             ok(f"{rid} 的类型/范围错误被指出（含 {marker}）", marker in err, err[:80])
 
+        # ── [8] 凭证失效 + 房间没在跑 → 卡片上必须写「去重新登录」 ──
+        #
+        # 用户反馈原话：「打开的时候如果遇到登录凭证失效，会有报错，而不是引导用户
+        # 重新登录恢复凭证」。以前 `stopped + needs_login` 这个组合 `status_note`
+        # 是 None，卡片上只有「已停止」—— 真正原因藏在另一个字段里，只有点开详情
+        # 才看见。`auth_status == "error"` 同理（以前一片空白）。
+        print("[8] 凭证失效 / 异常退出：卡片上要写得出下一步")
+        for rid, st in (
+                ("8888888888", {"status": "needs_login",
+                                "reason": "B站登录凭证已失效（Cookie 过期或被踢下线）。"
+                                          "请到 WebUI「用户管理 → B站账号」扫码登录后重启房间。"}),
+                ("9999999999", {"status": "error", "reason": "机器人异常退出：模拟"}),
+        ):
+            d = tmp / "rooms" / rid
+            (d / "data").mkdir(parents=True)
+            (d / "config.yaml").write_text(ex2, encoding="utf-8")
+            (d / "data" / "auth_status.json").write_text(
+                json.dumps(dict(st, ts=int(__import__("time").time())), ensure_ascii=False),
+                encoding="utf-8")
+        srv._ROOM_CFG_CACHE.clear()
+        code, body = call("/api/rooms")
+        rows3 = {}
+        try:
+            rows3 = {r["room_id"]: r for r in (json.loads(body).get("rooms") or [])}
+        except Exception:  # noqa: BLE001
+            pass
+        note_auth = (rows3.get("8888888888") or {}).get("status_note") or ""
+        ok("needs_login 的卡片 status_note 指向重新登录", "重新登录" in note_auth,
+           f"note={note_auth[:60]!r}")
+        note_err = (rows3.get("9999999999") or {}).get("status_note") or ""
+        ok("error 状态的卡片说清是异常退出", "异常退出" in note_err, note_err[:60])
+        # **只挂在该房间上**：别的房间（配置坏了 / 正常）不能被套上这句话。
+        leaked = [rid for rid, row in rows3.items()
+                  if rid != "8888888888" and "重新登录" in str(row.get("status_note") or "")]
+        ok("没有 auth_status.json 的房间不误报", not leaked, leaked)
+        leaked2 = [rid for rid, row in rows3.items()
+                   if rid != "9999999999" and "异常退出" in str(row.get("status_note") or "")]
+        ok("error 文案也不许串到别的房间", not leaked2, leaked2)
+
         server.should_exit = True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

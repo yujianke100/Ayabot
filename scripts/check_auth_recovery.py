@@ -184,6 +184,109 @@ async def main() -> int:
     if stub._dropped_no_uid != 53:
         failures.append(f"丢弃计数应累加到 53，实际 {stub._dropped_no_uid}")
 
+    # ── 场景 5: 凭证等扫码期间机器人又异常退出 → 不许把 needs_login 覆盖成 error ──
+    #
+    # 用户反馈的原话是「打开的时候如果遇到登录凭证失效，会有报错，而不是引导用户
+    # 重新登录恢复凭证」。链路：`prepare_credential()` 写 needs_login →
+    # 之后 `_supervised_run` 里任何异常都会 `write_status("error")` →
+    # WebUI 的红条只认 needs_login（`v-if="r.auth_status === 'needs_login'"`）
+    # → 引导整块消失，只剩一句「机器人异常退出」。
+    print("\n[5] 凭证失效期间崩溃：needs_login 不许被 error 覆盖")
+    import app.process_manager as _pm
+
+    cred_path.write_text(json.dumps(BOGUS), encoding="utf-8")
+    config5 = load_config(build_config(cred_path, wait=False))
+    auth5 = AuthManager(config5)
+    try:
+        await auth5.prepare_credential()
+    except CredentialError:
+        pass
+    before = auth5.load_status().get("status")
+    print(f"    凭证失效后状态: {before}")
+    if before != "needs_login":
+        failures.append(f"凭证失效后状态应为 needs_login，实际 {before}")
+
+    auth5.write_error("机器人异常退出：模拟")
+    after = auth5.load_status()
+    print(f"    异常退出后状态: {after.get('status')} / 原因={after.get('reason','')[:40]}")
+    if after.get("status") != "needs_login":
+        failures.append(
+            f"异常退出把 needs_login 覆盖成了 {after.get('status')}（引导重新登录会消失）")
+    if "扫码" not in str(after.get("reason", "")):
+        failures.append("保留下来的原因里没有了「扫码」引导")
+
+    # 反过来：状态本来是 ok 时，异常退出必须写成 error（不能一律吞成 needs_login）
+    auth6 = AuthManager(load_config(build_config(cred_path, wait=True)))
+    auth6.mark_ok()
+    auth6.write_error("机器人异常退出：模拟")
+    s6 = auth6.load_status().get("status")
+    print(f"    ok 状态下异常退出后: {s6}")
+    if s6 != "error":
+        failures.append(f"正常状态下的异常退出应写成 error，实际 {s6}")
+
+    # ── 场景 6: bot_error.json 里不许出现 traceback 源码片段 ──
+    print("\n[6] bot_error.json：给人看的异常不拼 traceback")
+    data_dir = SCRATCH / "errbox"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        raise CredentialError("未找到 B站 登录凭证。请到 WebUI「用户管理 → B站账号」扫码登录后重启房间。")
+    except CredentialError as exc:
+        _pm._write_bot_error(data_dir, exc)
+    stored = json.loads((data_dir / "bot_error.json").read_text(encoding="utf-8"))
+    reason = str(stored.get("reason", ""))
+    print(f"    写入: {reason}")
+    if "CredentialError:" in reason:
+        failures.append("user_facing 异常不该带异常类名前缀")
+    if "f\"{reason}" in reason or "raise CredentialError" in reason or " / ) " in reason:
+        failures.append(f"bot_error.json 里混进了 traceback 源码片段: {reason[:120]}")
+    if reason.count("扫码登录") > 1:
+        failures.append(f"同一条消息重复了 {reason.count('扫码登录')} 次")
+
+    # 普通异常仍然要留栈尾（否则真崩了反而查不出是哪里）
+    try:
+        {}["k"]
+    except KeyError as exc:
+        _pm._write_bot_error(data_dir, exc)
+    stored2 = json.loads((data_dir / "bot_error.json").read_text(encoding="utf-8"))
+    r2 = str(stored2.get("reason", ""))
+    print(f"    普通异常: {r2[:120]}")
+    if "KeyError" not in r2 or "|" not in r2:
+        failures.append("普通异常仍应保留「类型: 消息 | 栈尾」")
+
+    # ── 场景 7: bot.log 里没有 [ERROR] 行时，报错不能只剩退出码 ──
+    print("\n[7] 子进程秒退且日志无 [ERROR]：必须把最后一行带出来")
+    logf = SCRATCH / "bot_no_error.log"
+    logf.write_text(
+        "Traceback (most recent call last):\n"
+        '  File "<string>", line 1, in <module>\n'
+        "ModuleNotFoundError: No module named 'app'\n",
+        encoding="utf-8")
+    got = _pm._last_error_from_log(logf)
+    print(f"    取到: {got!r}")
+    if "No module named 'app'" not in got:
+        failures.append(f"没有退回到最后一行输出，取到的是 {got!r}")
+
+    # 空文件 / 不存在 / 全是分隔符 → 空串（调用方会用自己的默认文案）
+    empty = SCRATCH / "empty.log"
+    empty.write_text("", encoding="utf-8")
+    if _pm._last_error_from_log(empty) != "":
+        failures.append("空日志应返回空串")
+    if _pm._last_error_from_log(SCRATCH / "nope.log") != "":
+        failures.append("不存在的日志应返回空串")
+    specks = SCRATCH / "specks.log"
+    specks.write_text("---\n...\n", encoding="utf-8")
+    if _pm._last_error_from_log(specks) != "":
+        failures.append("只有分隔符的日志应返回空串")
+
+    # [ERROR] 行仍优先于「最后一行」
+    mixed = SCRATCH / "mixed.log"
+    mixed.write_text(
+        "2026-12-10 21:00:00 [ERROR] bili-live-robot: 配置写错了\n"
+        "后面一行普通日志\n", encoding="utf-8")
+    got2 = _pm._last_error_from_log(mixed)
+    if "配置写错了" not in got2:
+        failures.append(f"[ERROR] 行应优先，取到 {got2!r}")
+
     if failures:
         print("\nFAILED:")
         for f in failures:
