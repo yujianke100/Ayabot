@@ -179,6 +179,50 @@ def check_general_config(tmp: Path) -> None:
         ok("没有把 web_ui 段塞进房间配置", "web_ui" not in room,
            room.get("web_ui"))
 
+        # ── 反向保护：房间自己定制过的字段不许被全局保存覆盖 ──
+        # 真实场景：用户两个房间，房间 222222 单独改过欢迎词（女友的直播间），
+        # 在「设置」页改个致谢开关不该把它的欢迎词冲掉。
+        print("[1b] 房间单独定制过的字段不许被全局保存覆盖")
+        raw222 = yaml.safe_load(
+            (tmp / "rooms" / "222222" / "config.yaml").read_text(encoding="utf-8"))
+        raw222["features"]["welcome_template"] = "222 专属欢迎词{uname}"
+        raw222["features"]["welcome_enabled"] = True   # 也和全局不同
+        (tmp / "rooms" / "222222" / "config.yaml").write_text(
+            yaml.safe_dump(raw222, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+        body2 = {"features": {"welcome_enabled": False,
+                              "welcome_template": "全局第二次{uname}",
+                              "thanks_enabled": True}}
+        code, resp, _ = http("/api/general_config", "POST", body2, cookie=ck)
+        ok("第二次保存 200", code == 200, f"{code} {resp[:100]}")
+        d2 = {}
+        try:
+            d2 = json.loads(resp)
+        except Exception:  # noqa: BLE001
+            pass
+        skipped = d2.get("skipped_rooms") or []
+        ok("定制过的房间被报告为「跳过」",
+           any(s.get("room_id") == "222222" for s in skipped), skipped)
+
+        r222 = yaml.safe_load(
+            (tmp / "rooms" / "222222" / "config.yaml").read_text(encoding="utf-8"))
+        ok("222 的专属欢迎词没被覆盖",
+           r222["features"]["welcome_template"] == "222 专属欢迎词{uname}",
+           r222["features"]["welcome_template"])
+        ok("222 的 welcome_enabled 也没被覆盖",
+           r222["features"]["welcome_enabled"] is True,
+           r222["features"]["welcome_enabled"])
+        ok("但没定制过的 thanks_enabled 跟随了全局",
+           r222["features"]["thanks_enabled"] is True,
+           r222["features"]["thanks_enabled"])
+
+        r111 = yaml.safe_load(
+            (tmp / "rooms" / "111111" / "config.yaml").read_text(encoding="utf-8"))
+        ok("111（全部跟随全局）拿到了第二次的值",
+           r111["features"]["welcome_template"] == "全局第二次{uname}"
+           and r111["features"]["welcome_enabled"] is False,
+           (r111["features"]["welcome_template"], r111["features"]["welcome_enabled"]))
+
         # 配置写坏的房间要被点名，而不是静默跳过
         (tmp / "rooms" / "222222" / "config.yaml").write_text("features: [\n", encoding="utf-8")
         code, resp, _ = http("/api/general_config", "POST", body, cookie=ck)

@@ -2740,8 +2740,24 @@ async def api_get_general_config():
 _GENERAL_TO_ROOMS: tuple[str, ...] = ("cooldown", "rate_limit", "features")
 
 
-def _apply_general_to_rooms(body: dict) -> tuple[list[str], list[dict]]:
-    """把「全局配置」里的机器人行为段写进**每个房间**的 config.yaml。
+def _flat_leaf_changes(old: dict, new: dict) -> dict[str, dict[str, Any]]:
+    """比较两段配置，返回 {段名: {叶子键: 新值}}（只处理一层，全局配置都是平铺标量）。"""
+    out: dict[str, dict[str, Any]] = {}
+    for sec in _GENERAL_TO_ROOMS:
+        o = old.get(sec)
+        n = new.get(sec)
+        if not isinstance(o, dict) or not isinstance(n, dict):
+            continue
+        changed = {k: v for k, v in n.items()
+                   if k not in o or o.get(k) != v}
+        if changed:
+            out[sec] = changed
+    return out
+
+
+def _apply_general_to_rooms(body: dict, old_global: dict | None = None
+                            ) -> tuple[list[str], list[dict], list[dict]]:
+    """把「全局配置」里**真的变了的**机器人行为字段同步到每个房间的 config.yaml。
 
     为什么必须这样做：机器人读的是 `rooms/<id>/config.yaml`（`process_manager`
     和 `python -m app.main --room X` 都这么取），而 `/api/general_config`
@@ -2749,26 +2765,59 @@ def _apply_general_to_rooms(body: dict) -> tuple[list[str], list[dict]]:
     发送间隔 —— 全部只改了根配置，**任何一个房间都不会生效**，连重启都不会：
     重启后每个房间还是按自己那份 config.yaml 跑。界面上却写着「已保存（重启后生效）」。
 
-    这是「点了停止/改了设置都没用」的另一条主路：用户在「设置」页关掉欢迎，
-    回到直播间还在欢迎。
+    这条是「点了停止/改了设置都没用」的主路之一。
+
+    **但要小心不要反向破坏**：如果用户给某个房间单独定制过欢迎词，全局保存
+    不该把它覆盖掉。所以每个字段按「跟随判定」处理：
+
+        房间当前值 == 旧全局值  → 这个字段是「跟随全局」的，写成新值
+        房间当前值 != 旧全局值  → 用户按房间定制过，**跳过**并报告
 
     只写 `cooldown` / `rate_limit` / `features` 三段（`web_ui` 是 WebUI 自己的，
-    房间 bot 不读，写进去只会让配置更乱）。返回 (成功房间, 失败详情)。
+    房间 bot 不读）。
+
+    返回 (成功房间, 失败详情, 跳过详情)。
     """
     from app.config import DEFAULT_ROOMS_DIR, update_config_from_dict  # noqa: PLC0415
 
-    subset = {k: v for k, v in body.items()
-              if k in _GENERAL_TO_ROOMS and isinstance(v, dict)}
-    if not subset:
-        return [], []
+    changes = _flat_leaf_changes(old_global or {}, body)
+    if not changes:
+        return [], [], []
     rooms_dir = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
     if not rooms_dir.exists():
-        return [], []
+        return [], [], []
     applied: list[str] = []
     failed: list[dict] = []
+    skipped: list[dict] = []
     for d in sorted(rooms_dir.iterdir()):
         cfg = d / "config.yaml"
         if not cfg.is_file():
+            continue
+        try:
+            room_raw = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"room_id": d.name, "error": str(exc)[:200]})
+            continue
+        if not isinstance(room_raw, dict):
+            room_raw = {}
+        subset: dict[str, dict[str, Any]] = {}
+        kept: list[str] = []          # 这个房间被跳过的字段
+        for sec, kv in changes.items():
+            room_sec = room_raw.get(sec)
+            old_sec = (old_global or {}).get(sec)
+            room_sec = room_sec if isinstance(room_sec, dict) else {}
+            old_sec = old_sec if isinstance(old_sec, dict) else {}
+            take = {}
+            for k, v in kv.items():
+                if room_sec.get(k) == old_sec.get(k) or k not in room_sec:
+                    take[k] = v
+                else:
+                    kept.append(f"{sec}.{k}")
+            if take:
+                subset[sec] = take
+        if kept:
+            skipped.append({"room_id": d.name, "keys": kept})
+        if not subset:
             continue
         try:
             if update_config_from_dict(subset, str(cfg)):
@@ -2779,24 +2828,33 @@ def _apply_general_to_rooms(body: dict) -> tuple[list[str], list[dict]]:
             failed.append({"room_id": d.name, "error": str(exc)[:200]})
     if failed:
         logger.warning("全局配置应用到房间时失败：%s", failed)
-    return applied, failed
+    if skipped:
+        logger.info("全局配置跳过了这些房间的自定义字段：%s", skipped)
+    return applied, failed, skipped
 
 
 @app.post("/api/general_config")
 async def api_save_general_config(request: Request):
-    """保存机器人全局配置到 config.yaml，并**同步到每个房间**。"""
+    """保存机器人全局配置到 config.yaml，并**同步到跟随全局的房间**。"""
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "bad request"}, status_code=400)
 
+    # 先读旧全局值：要靠它判断「房间这个字段是跟随全局还是用户定制过」
+    old_global: dict = {}
+    try:
+        old_global = yaml.safe_load(Path(_CONFIG_YAML_PATH).read_text(encoding="utf-8")) or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("读取旧全局配置失败（按「无旧值」处理）：%s", exc)
+
     err = _save_cfg_or_error(body, _CONFIG_YAML_PATH, "全局配置保存")
     if err is not None:
         return err
-    applied, failed = _apply_general_to_rooms(body)
+    applied, failed, skipped = _apply_general_to_rooms(body, old_global)
     hot = sum(1 for rid in applied if _apply_config_to_running_bot(rid) == "instant")
     return {"ok": True, "applied_rooms": len(applied), "hot_rooms": hot,
-            "failed_rooms": failed}
+            "failed_rooms": failed, "skipped_rooms": skipped}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -12126,6 +12184,11 @@ createApp({
                     let msg = `✅ 已保存，并应用到 ${n} 个房间`;
                     if (hot) msg += `（${hot} 个正在运行的机器人立即生效）`;
                     else if (n) msg += '（机器人最多 15 秒内自动生效）';
+                    const skipped = data.skipped_rooms || [];
+                    if (skipped.length) {
+                        const detail = skipped.map(s => `${s.room_id} 的 ${(s.keys || []).join('、')}`).join('；');
+                        msg += `；以下房间单独定制过、没有被覆盖：${detail}`;
+                    }
                     if (bad) msg += `；${bad} 个房间写入失败，见服务端日志`;
                     cfgSaveMsg.value = msg;
                     cfgSaveOk.value = bad === 0;
