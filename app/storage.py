@@ -15,6 +15,32 @@ from app import tzutil
 logger = logging.getLogger(__name__)
 
 
+def guard_db_path(db_path: str | Path) -> None:
+    """拒绝「看起来是房间号/uid，其实是当路径传进来的」数据库路径。
+
+    `sqlite3.connect("1946287911")` 会**在进程当前目录里造出一个名叫
+    `1946287911` 的数据库文件**，然后建好全部空表 —— 一切看起来都正常，
+    只是数据永远读不到。实测就是这样在仓库根留下了一个 94208 字节的
+    `1946287911`（空表），排查了半天才发现是某个调用把 room_id 当 db_path 传了。
+
+    判据要精确，不能误伤正常用法：
+      - 带目录（`data/bot.db`、`C:/x/y.db`）→ 放行；
+      - 带扩展名（`bot.db`、`x.sqlite3`）→ 放行；
+      - 纯数字/纯字母数字下划线且**没有点**（`1946287911`、`3706957229722452`）
+        → 几乎必然是把 id 当路径传了，直接报错。
+    """
+    s = str(db_path).strip()
+    if not s:
+        raise ValueError("数据库路径是空的：调用方把 id 当路径传了？")
+    p = Path(s)
+    if p.parent != Path(".") or p.suffix:
+        return
+    raise ValueError(
+        f"数据库路径 {s!r} 看起来是房间号/uid，不是文件路径。"
+        f"直接 connect 会在当前目录造出一个同名空库（数据永远读不到）。"
+        f"请传完整路径，例如 rooms/{s}/data/bot.db。")
+
+
 @dataclass(slots=True)
 class GiftEvent:
     ts: int
@@ -98,18 +124,33 @@ class StatsStore:
     STATS_EVENT_TYPE = "SEND_GIFT"
 
     def __init__(self, db_path: str) -> None:
+        guard_db_path(db_path)
         p = Path(db_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         self._db_path = str(p)
         self._conn = sqlite3.connect(p)
-        # busy_timeout 放最前面：后面每一条 PRAGMA 都可能撞到别的连接（房间机器人、
-        # 并发的导入、WebUI 的只读查询）持有的锁。
-        self._conn.execute("PRAGMA busy_timeout=8000;")
-        self._enable_wal()
-        self._conn.execute("PRAGMA synchronous=NORMAL;")
-        # SQL 里按天/按月分组要用配置时区，不能用 SQLite 的 localtime（那是系统时区）
-        tzutil.install_sqlite_functions(self._conn)
-        self._create_tables()
+        # **打开成功之后、建表之前，任何一步都可能抛**（库文件坏了 → PRAGMA 就炸；
+        # 磁盘满 → 建索引失败）。以前这里没有兜底：`self._conn` 已经打开，
+        # 异常一抛对象就没人管了，连接**永远不会 close** ——
+        # 而 Windows 上被 sqlite 打开的文件不允许改名/删除，于是：
+        #   - 库坏掉时用户每刷新一次页面就泄漏一个连接 + 一直锁着 bot.db；
+        #   - 错误提示里让他「把 bot.db 改名备份」，他照着做会看到
+        #     `WinError 32 另一个程序正在使用此文件`（实测就是这样复现的）。
+        try:
+            # busy_timeout 放最前面：后面每一条 PRAGMA 都可能撞到别的连接（房间机器人、
+            # 并发的导入、WebUI 的只读查询）持有的锁。
+            self._conn.execute("PRAGMA busy_timeout=8000;")
+            self._enable_wal()
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            # SQL 里按天/按月分组要用配置时区，不能用 SQLite 的 localtime（那是系统时区）
+            tzutil.install_sqlite_functions(self._conn)
+            self._create_tables()
+        except BaseException:
+            try:
+                self._conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     def _enable_wal(self) -> None:
         """切到 WAL，并**容忍别人先切好了**。

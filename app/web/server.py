@@ -604,6 +604,54 @@ async def _handle_os_error(request: Request, exc: OSError):
     return JSONResponse(
         {"error": _disk_error_hint(exc), "hint": "os_error"}, status_code=500)
 
+
+def _db_error_hint(exc: BaseException) -> str:
+    """把 `sqlite3.DatabaseError` 翻译成用户能照着做的话。
+
+    真实场景：断电、磁盘写满、把 bot.db 从别处拷了一半过来、杀毒软件隔离了
+    部分扇区 —— 库文件就坏了。这时大部分统计接口都有自己的 `except` 会回
+    中文，但**漏一个就是纯英文 `Internal Server Error`**（实测 `stats_check`
+    和 `imports` 就是这样），用户只会说「统计坏了 / 报错了」。
+    """
+    text = str(exc)
+    low = text.lower()
+    if "no such table" in low:
+        return ("这个房间还没有统计表（通常是刚建的房间，还没有收到过礼物）。"
+                "如果直播间明明有人送礼，说明机器人没有写进这个库。")
+    if "not a database" in low or "malformed" in low or "encrypted" in low:
+        return (f"数据库文件**损坏了**（{text}）。可能原因：断电、磁盘写满、"
+                "拷贝过程中断、杀毒软件隔离。"
+                "房间数据在 程序目录\\rooms\\<房间号>\\data\\bot.db —— "
+                "可以先把它改名备份（例如 bot.db.bad），重启后机器人会新建一个空库并从此刻"
+                "重新统计（历史数据不会自动恢复）。")
+    if "locked" in low or "busy" in low:
+        return (f"数据库正被占用（{text}）。常见原因：另一个 Ayabot 实例 / 数据库"
+                "查看工具正在读写同一个 bot.db。请关掉其它实例后重试。")
+    return f"读取统计数据库失败（{text}）"
+
+
+@app.exception_handler(sqlite3.DatabaseError)
+async def _handle_db_error(request: Request, exc: sqlite3.DatabaseError):
+    """兜住所有漏网的数据库错误（`sqlite3.OperationalError` 也是它的子类）。"""
+    logger.error("数据库错误：%s %s -> %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        {"error": _db_error_hint(exc), "hint": "db_error"}, status_code=500)
+
+
+def _err_text(exc: BaseException, prefix: str = "") -> str:
+    """各接口 `except` 里拼错误文案的统一入口。
+
+    以前每个端点都写 `{"error": f"读取日期列表失败：{exc}"}` —— 库坏掉时用户
+    看到的是「读取日期列表失败：file is not a database」，一行英文，
+    既不知道严重程度，也不知道该动哪个文件。凡是数据库错误一律走
+    `_db_error_hint`（它会说明「库损坏了 / 怎么办」），其余保持原前缀。
+    """
+    if isinstance(exc, sqlite3.DatabaseError):
+        return _db_error_hint(exc)
+    return f"{prefix}{exc}" if prefix else str(exc)
+
+
+
 # ══════════════════════════════════════════════════════════════════
 #  Auth
 # ══════════════════════════════════════════════════════════════════
@@ -1380,6 +1428,9 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
     少了这一步，SQL 里的 `ayabot_date(ts)` / `ayabot_month(ts)` 会直接报
     「no such function」，所以 server.py 里不要再直接 sqlite3.connect。
     """
+    from app.storage import guard_db_path  # noqa: PLC0415
+
+    guard_db_path(db_path)
     conn = sqlite3.connect(str(db_path))
     tzutil.install_sqlite_functions(conn)
     return conn
@@ -1484,9 +1535,72 @@ async def _startup():
     # 缓存目录只涨不清（一场热门直播能缓存上千张头像）。
     register_periodic_task(_clean_expired_cache, "image-cache")
     # 自动启动所有已配置的房间（Docker 部署时自动拉起）
-    asyncio.create_task(_auto_start_rooms())
+    _spawn_vital("auto_start", _auto_start_rooms)
     # 房间守护：崩溃/假死自动恢复
-    asyncio.create_task(_supervise_loop())
+    _spawn_vital("supervise", _supervise_loop)
+    # 监管「监管者」：上面这个守护循环一旦意外结束，全房间的自动恢复就没了
+    _spawn_vital("vital_guard", _vital_guard_loop)
+
+
+#: 长命后台任务：名字 → 协程工厂。**必须能被重启**。
+#: re-create 一次的成本极低，而它挂掉之后用户的感受是「机器人莫名其妙关了、
+#: 点一下重启又好了」—— 那正是没人在监管的状态。
+_VITAL_TASKS: dict[str, "asyncio.Task"] = {}
+_VITAL_FACTORIES: dict[str, object] = {}
+#: 每个任务被重启的次数（写进日志，方便判断是不是反复在崩）
+_VITAL_RESTARTS: dict[str, int] = {}
+
+
+def _spawn_vital(name: str, factory) -> None:
+    """创建/重建一个长命后台任务，并把异常打到日志里（不再静默）。
+
+    `asyncio.create_task` 的异常**没人 retrieve 就等于消失在 devnull**：
+    exe 是窗口模式，stderr 是空的。以前 `_supervise_loop` 一旦因为
+    BaseException（或被别的任务连带取消）结束，房间守护就永久消失，
+    而界面上一切正常 —— 用户只会说「机器人有时候自己就关了」。
+    """
+    _VITAL_FACTORIES[name] = factory
+    try:
+        task = asyncio.create_task(factory(), name=f"vital-{name}")
+    except Exception as exc:  # noqa: BLE001
+        logger.error("后台任务 %s 启动失败：%s", name, exc)
+        return
+    _VITAL_TASKS[name] = task
+
+    def _done(t: "asyncio.Task", _name: str = name) -> None:
+        if t.cancelled():
+            logger.info("后台任务 %s 已取消（正常退出）", _name)
+            return
+        exc = t.exception()
+        if exc is not None:
+            logger.error("后台任务 %s 意外结束：%s", _name, exc, exc_info=exc)
+        else:
+            logger.warning("后台任务 %s 提前结束（没有异常）", _name)
+
+    task.add_done_callback(_done)
+
+
+async def _vital_guard_loop() -> None:
+    """每 30 秒确认长命后台任务还活着，死掉就重建。
+
+    **这是「机器人意外关闭」的最后一道兜底**：`_supervise_loop` 负责重启房间，
+    但要有人负责重启它。以前谁都没有 —— 守护循环一死，所有房间就再也不会
+    自动恢复，而界面上仍然是「运行中 / 已停止」这种看不出问题的状态。
+    """
+    while True:
+        await asyncio.sleep(30)
+        for name, task in list(_VITAL_TASKS.items()):
+            if name == "vital_guard":
+                continue
+            if not task.done():
+                continue
+            factory = _VITAL_FACTORIES.get(name)
+            if factory is None:
+                continue
+            n = _VITAL_RESTARTS.get(name, 0) + 1
+            _VITAL_RESTARTS[name] = n
+            logger.warning("后台任务 %s 已结束，第 %d 次重建", name, n)
+            _spawn_vital(name, factory)
 
 
 @app.on_event("shutdown")
@@ -2286,7 +2400,7 @@ def _api_ranking_blocking(start: str, end: str, gift_type: str = "all"):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:
         logger.exception("ranking api failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
     finally:
         if conn is not None:
             try:
@@ -2385,7 +2499,7 @@ def _api_user_gifts_blocking(uid: int, date: str, gift_type: str = "all"):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:
         logger.exception("user_gifts api failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
     finally:
         if conn is not None:
             try:
@@ -2427,7 +2541,7 @@ def _api_user_dates_blocking(uid: int):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:
         logger.exception("user_dates api failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
     finally:
         if conn is not None:
             try:
@@ -2475,7 +2589,7 @@ async def api_delete_old(request: Request):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:  # noqa: BLE001
         logger.exception("delete failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 def _delete_old_legacy_blocking(before_ts: int, cut_month: str) -> dict:
@@ -5878,7 +5992,7 @@ async def api_room_log_export(room_id: str):
             filename=f"bot_{room_id}.log",
         )
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 @app.post("/api/rooms/{room_id}/log/clear")
@@ -5891,7 +6005,7 @@ async def api_room_log_clear(room_id: str):
             log_path.write_text("", encoding="utf-8")
         return {"ok": True}
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 @app.get("/api/rooms/{room_id}/log")
@@ -5916,7 +6030,7 @@ async def api_room_log(room_id: str, request: Request, lines: int = 200):
         tail = text.splitlines() if text else []
         return {"lines": tail, "total": len(tail), "truncated_to": want}
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 def _room_ranking_blocking(room_id: str, rStart: str, rEnd: str, rType: str) -> dict:
@@ -6013,7 +6127,7 @@ async def api_room_ranking(room_id: str, rStart: str = "", rEnd: str = "", rType
         # 用户看到的就是「所有统计都是 0」，而真实原因（比如某行 raw_json 损坏导致
         # SQLite 报 malformed JSON）被完全吞掉了。
         logger.exception("room %s ranking failed", room_id)
-        return JSONResponse({"error": f"统计查询失败：{exc}"}, status_code=500)
+        return JSONResponse({"error": _err_text(exc, "统计查询失败：")}, status_code=500)
 
 
 @app.get("/api/rooms/{room_id}/user_gifts")
@@ -6113,7 +6227,7 @@ def _api_room_user_gifts_blocking(room_id: str, uid: int = 0, date: str = "", gi
         # 以前是裸 `except: return []` —— 查库失败（库损坏 / 权限 / 锁超时）和
         # 「这一天真的没有送礼」在界面上完全一样，用户只会说「统计没了」。
         logger.warning("room %s user_gifts failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": f"读取礼物明细失败：{exc}"}, status_code=500)
+        return JSONResponse({"error": _err_text(exc, "读取礼物明细失败：")}, status_code=500)
     finally:
         if conn is not None:
             try:
@@ -6149,7 +6263,7 @@ async def api_room_guards(room_id: str, rStart: str = "", rEnd: str = "", limit:
             _guards_blocking, db_path, rStart, rEnd, max(1, min(limit, 1000)))
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s guards query failed: %s", room_id, exc)
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 @app.get("/api/rooms/{room_id}/user_dates")
@@ -6182,7 +6296,7 @@ def _api_room_user_dates_blocking(room_id: str, uid: int = 0):
     except Exception as exc:  # noqa: BLE001
         # 静默返回 [] 会让日历变成「这个月一条记录都没有」，而真实原因是查库失败
         logger.warning("room %s user_dates failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": f"读取有数据的日期失败：{exc}"}, status_code=500)
+        return JSONResponse({"error": _err_text(exc, "读取有数据的日期失败：")}, status_code=500)
     finally:
         # **查询失败也要关连接**。以前 `conn.close()` 写在成功路径上，
         # 失败时连接泄漏 —— 而 Windows 上被 sqlite 打开的文件**不允删除/替换**，
@@ -6227,7 +6341,7 @@ async def api_room_all_dates(room_id: str):
     except Exception as exc:  # noqa: BLE001
         # 和上面两个同理：日历里「全灰」和「查询失败」必须能区分开
         logger.warning("room %s all_dates failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": f"读取日期列表失败：{exc}"}, status_code=500)
+        return JSONResponse({"error": _err_text(exc, "读取日期列表失败：")}, status_code=500)
 
 
 def _export_all_blocking(
@@ -6416,7 +6530,7 @@ async def api_room_export_all(
     except Exception as exc:
         # 不要 return []：那会让"导出失败"和"没有数据"完全无法区分
         logger.exception("room %s export failed", room_id)
-        return JSONResponse({"error": f"导出失败：{exc}"}, status_code=500)
+        return JSONResponse({"error": _err_text(exc, "导出失败：")}, status_code=500)
 
 
 def _parse_raw_json(value) -> dict:
@@ -6983,7 +7097,7 @@ async def api_room_delete_old(room_id: str, request: Request):
         # 删除 + 重算聚合放线程（见函数注释）
         return await asyncio.to_thread(_delete_old_blocking, db_path, date_str, data_type)
     except Exception as exc:
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 def _clean_orphan_monthly_stats(db_path: Path) -> None:
@@ -7166,7 +7280,7 @@ async def api_get_danmaku_log(request: Request, room_id: str = "", limit: int = 
             _parse_dates_param(dates))
     except Exception as exc:  # noqa: BLE001
         logger.exception("danmaku_log get failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 @app.get("/api/rooms/{room_id}/danmaku/dates")
@@ -7179,7 +7293,7 @@ async def api_room_danmaku_dates(room_id: str):
         return await asyncio.to_thread(_danmaku_dates_blocking, db_path)
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku dates failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": f"读取弹幕日期失败：{exc}"}, status_code=500)
+        return JSONResponse({"error": _err_text(exc, "读取弹幕日期失败：")}, status_code=500)
 
 
 @app.get("/api/rooms/{room_id}/danmaku/export")
@@ -7214,7 +7328,7 @@ async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku export failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 @app.delete("/api/rooms/{room_id}/danmaku/clear")
@@ -7233,7 +7347,7 @@ async def api_room_danmaku_clear_dates(room_id: str, date_from: str = "", date_t
             _parse_dates_param(dates))
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku clear failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 
@@ -7320,7 +7434,7 @@ async def api_external_user_stats(
         return await asyncio.to_thread(_external_user_stats_blocking, db_path, uid, period)
     except Exception as exc:
         logger.exception("external user_stats failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 @app.get("/api/external/api_token")
@@ -7759,7 +7873,7 @@ async def api_external_ranking(
         return await asyncio.to_thread(_external_ranking_blocking, db_path, period, gift_type, limit)
     except Exception as exc:
         logger.exception("external ranking failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 def _external_room_stats_blocking(db_path: Path, period) -> dict:
@@ -7847,7 +7961,7 @@ async def api_external_room_stats(
         return await asyncio.to_thread(_external_room_stats_blocking, db_path, period)
     except Exception as exc:
         logger.exception("external room_stats failed")
-        return JSONResponse({"error": str(exc)}, status_code=500)
+        return JSONResponse({"error": _err_text(exc)}, status_code=500)
 
 
 @app.post("/api/external/api_domain")
