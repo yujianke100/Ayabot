@@ -329,10 +329,20 @@ def _mark_desired(room_id: str, running: bool) -> bool:
     return _save_desired_states(states)
 
 
-def _persist_warning(room_id: str, ok: bool, what: str) -> str:
-    """期望状态没写进磁盘时给前端的提示（空串 = 一切正常）。"""
+def _persist_warning(room_id: str, ok: bool, what: str, stopping: bool = False) -> str:
+    """期望状态没写进磁盘时给前端的提示（空串 = 一切正常）。
+
+    **停止和启动的后果是相反的**，不能共用一句话：启动没记住 → 下次不会自动跑；
+    停止没记住 → 下次（守护/重启后）**还会自己跑起来**，用户看到的就是
+    「点了停止，过一会儿又开始发弹幕了」。
+    """
     if ok:
         return ""
+    if stopping:
+        return (f"机器人已{what}，但「停止」没能记到磁盘"
+                f"（{_desired_path()} 写入失败）。守护进程或软件重启后，"
+                f"这个房间可能**又自己跑起来**；如果它又发弹幕了，请再点一次停止。"
+                f"常见原因：磁盘已满 / 数据目录只读。")
     return (f"机器人已{what}，但「下次启动自动恢复」的开关没能保存"
             f"（{_desired_path()} 写入失败）。重启软件后这个房间可能不会自动运行，"
             f"常见原因：磁盘已满 / 数据目录只读。")
@@ -606,24 +616,49 @@ def _save_users(users: dict) -> None:
 
 
 def _init_users() -> None:
-    """初始化 users.json：创建默认账号但不覆盖已通过 WebUI 修改过的密码。"""
+    """初始化 users.json：**只在全新安装时**创建默认账号。
+
+    以前这里每次启动都执行 `if "ayabot" not in users: users["ayabot"] = {默认 123456}` ——
+    用户在「用户管理」里把那个默认弱口令账号删掉，重启后它就**原封不动地回来了**
+    （还带 `must_reset_password`），等于「删了也没用」，而且永远留着一个 123456 的
+    管理员后门。同理 config.yaml 里的默认账号也会被反复塞回来。
+
+    现在：只有 users.json **不存在或为空**（= 全新安装 / 全部账号被删光）才建默认账号，
+    并且打一条 WARNING 说明「正在重建默认账号」。已有任何账号就不动它。
+    """
     users = _load_users()
     if _USERS_CORRUPT:
         # 文件坏了就别往里写：写了等于用默认弱口令账号覆盖掉用户的账号表。
         logger.error("跳过默认账号初始化（users.json 损坏，见上一条错误日志）")
         return
-    default_pw_hash = _hash_password("123456")
-    # AUTH_USER（config.yaml 管理员账号）不存在则创建
-    if AUTH_USER not in users:
-        users[AUTH_USER] = {"password_hash": _hash_password(AUTH_PASS), "role": "admin", "allowed_rooms": []}
-    # ayabot 默认账号不存在则创建
-    if "ayabot" not in users:
-        users["ayabot"] = {"password_hash": default_pw_hash, "role": "admin", "allowed_rooms": [], "must_reset_password": True}
-    else:
-        # ayabot 存在且密码仍是默认 123456 → 补 must_reset_password 标记
-        ayabot = users["ayabot"]
-        if ayabot.get("password_hash") == default_pw_hash and "must_reset_password" not in ayabot:
+    if users:
+        # 已有账号表：只做一件无害的事 —— 给仍是默认密码的 ayabot 补 must_reset 标记
+        default_pw_hash = _hash_password("123456")
+        ayabot = users.get("ayabot")
+        if isinstance(ayabot, dict) and ayabot.get("password_hash") == default_pw_hash \
+                and "must_reset_password" not in ayabot:
             ayabot["must_reset_password"] = True
+            _save_users(users)
+        return
+
+    logger.warning(
+        "users.json 不存在或为空，正在创建默认管理员账号（用户名 %r，密码 123456）。"
+        "登录后请立刻到「用户管理」修改密码。", AUTH_USER or "ayabot")
+    default_pw_hash = _hash_password("123456")
+    # `must_reset_password` 只在**密码就是默认 123456**时置位。
+    # 以前这里对任何账号都置 True，于是用户自己在 config.yaml 里设的
+    # web_ui.username/password 一登录就被要求改密码（预览站/自检也卡在这一步，
+    # 表现为「登录后一直不出现房间列表」）。
+    weak = (not AUTH_PASS) or AUTH_PASS == "123456"
+    users[AUTH_USER or "ayabot"] = {
+        "password_hash": _hash_password(AUTH_PASS) if AUTH_PASS else default_pw_hash,
+        "role": "admin",
+        "allowed_rooms": [],
+        "must_reset_password": weak,
+    }
+    if "ayabot" not in users:
+        users["ayabot"] = {"password_hash": default_pw_hash, "role": "admin",
+                           "allowed_rooms": [], "must_reset_password": True}
     _save_users(users)
 
 
@@ -663,6 +698,21 @@ def _user_role(token: str) -> tuple[str, str, list]:
     if sess and sess[0] > time.time():
         return (sess[1], sess[2], sess[3])
     return ("", "", [])
+
+
+def _drop_other_sessions(username: str, keep: str = "") -> int:
+    """踢掉某个用户除 `keep` 之外的其它会话，返回踢掉的个数。
+
+    改密码/删账号时必须调：否则「用旧密码登录的设备」在会话到期前依然完全可用 ——
+    用户以为改密码就把别人赶出去了，实际没有。`keep` 是当前请求的 token，
+    留着它才不会刚改完密码就被弹回登录页。
+    """
+    victims = [t for t, v in list(_SESSIONS.items())
+               if v and v[1] == username and t != keep]
+    for t in victims:
+        _SESSIONS.pop(t, None)
+        _SESSION_COOKIE_AT.pop(t, None)
+    return len(victims)
 
 
 def _check_auth(request: Request) -> bool:
@@ -1188,6 +1238,15 @@ async def _shutdown():
 
 async def _auto_start_rooms() -> None:
     """延迟扫描 rooms/ 目录，按上次状态自动启停房间 Bot。"""
+    # 自检/预览/第三方工具可以设 `AYABOT_NO_AUTOSTART=1` 来彻底关掉「按真实状态
+    # 管理房间」。为什么需要这个开关：自检脚本只要 `init_app()` 一次真实部署目录
+    # 再起 uvicorn，`@app.on_event("startup")` 就会把这条后台逻辑拉起来 ——
+    # 实测本机一次全量门禁把用户的真实机器人（真实凭证、真连 B站）拉起来跑了几分钟。
+    # 把隔离做在「脚本记得改 base_dir」上不可靠（21 个脚本，漏一个就复发），
+    # 所以给一个总闸：`run_all_checks.py` 对所有子进程设上它。
+    if os.environ.get("AYABOT_NO_AUTOSTART") == "1":
+        logger.info("auto-start: 跳过（AYABOT_NO_AUTOSTART=1，常见于自检/预览）")
+        return
     try:
         await asyncio.sleep(3)
         cleanup_all_stale_pidfiles()
@@ -1198,6 +1257,7 @@ async def _auto_start_rooms() -> None:
             logger.info("auto-start: no rooms found on disk")
             return
         started = 0
+        kept = 0
         for room in rooms:
             room_id = room["room_id"]
             should_run = desired.get(room_id, saved.get(room_id, False))
@@ -1210,11 +1270,32 @@ async def _auto_start_rooms() -> None:
                 else:
                     logger.warning("auto-start: room %s failed to start", room_id)
             elif not should_run and status == "running":
-                logger.info("auto-start: stopping room %s (was stopped before restart)", room_id)
-                await stop_room_async(room_id)
+                # **绝不在启动时停掉一个正在跑的房间。**
+                #
+                # 这里以前是 `await stop_room_async(room_id)`。危险在于
+                # 「desired 说 false」并不等于「用户要它停」：
+                #   - `desired_states.json` 可能没写成功（历史上 `_save_desired_states`
+                #     静默失败过），于是用户在界面上启动了，磁盘上还是 false；
+                #   - 同一份部署目录上可能出现第二个 WebUI（预览站、`start.bat`、
+                #     自检脚本 `init_app(真实 config)`、升级时旧版本还没退），
+                #     它读到的 desired 是旧值 → 启动 3 秒后把**另一个进程**正在跑的
+                #     机器人 `taskkill /T` 掉；
+                #   - 用户手改过 desired_states.json（想临时关掉某个房间）。
+                # 这几种情况下，杀一个健康的机器人都是净损失：用户看到的是
+                # 「机器人自己关了」，点一下重启又好了（用户原话）。
+                #
+                # 停房间只能由**用户显式点击**（`/api/rooms/{id}/stop`）或
+                # `_supervise_loop` 按崩溃策略决定。启动阶段一律按「只做加法」处理。
+                kept += 1
+                logger.warning(
+                    "auto-start: room %s 正在运行但期望状态是「不运行」，"
+                    "按「只做加法」原则保持运行（要停请点停止）。"
+                    "若这不是你的操作，说明有另一个 WebUI 实例在读同一份 desired_states.json",
+                    room_id)
             else:
                 logger.debug("auto-start: room %s status unchanged, skip", room_id)
-        logger.info("auto-start: %d rooms auto-started", started)
+        logger.info("auto-start: %d rooms auto-started, %d kept running (desired=false)",
+                    started, kept)
         # 保存启动后的状态
         _save_room_states()
     except Exception as exc:
@@ -1468,6 +1549,11 @@ async def _zombie_restart_async(room_id: str, reason: str, now: float) -> None:
 
 async def _supervise_loop() -> None:
     """后台巡检：进程崩溃/假死时自动重启（Windows 上「机器人意外关闭」的兜底）。"""
+    if os.environ.get("AYABOT_NO_AUTOSTART") == "1":
+        # 自检/预览不该跑守护：它会不断把「期望运行但没跑」的房间重新拉起来，
+        # 也可能按崩溃策略去动别的进程正在管的房间。与 _auto_start_rooms 同闸。
+        logger.info("room supervisor: 跳过（AYABOT_NO_AUTOSTART=1）")
+        return
     await asyncio.sleep(_SUPERVISE_INTERVAL)
     logger.info("room supervisor started (interval=%ss)", int(_SUPERVISE_INTERVAL))
     while True:
@@ -2650,9 +2736,55 @@ async def api_get_general_config():
         return {"error": str(exc)}
 
 
+#: 全局配置里**跟机器人行为有关**的段。这些必须同时落到每个房间的 config.yaml。
+_GENERAL_TO_ROOMS: tuple[str, ...] = ("cooldown", "rate_limit", "features")
+
+
+def _apply_general_to_rooms(body: dict) -> tuple[list[str], list[dict]]:
+    """把「全局配置」里的机器人行为段写进**每个房间**的 config.yaml。
+
+    为什么必须这样做：机器人读的是 `rooms/<id>/config.yaml`（`process_manager`
+    和 `python -m app.main --room X` 都这么取），而 `/api/general_config`
+    只写根目录那份 `config.yaml`。于是「设置」页里改欢迎开关、致谢、定时消息、
+    发送间隔 —— 全部只改了根配置，**任何一个房间都不会生效**，连重启都不会：
+    重启后每个房间还是按自己那份 config.yaml 跑。界面上却写着「已保存（重启后生效）」。
+
+    这是「点了停止/改了设置都没用」的另一条主路：用户在「设置」页关掉欢迎，
+    回到直播间还在欢迎。
+
+    只写 `cooldown` / `rate_limit` / `features` 三段（`web_ui` 是 WebUI 自己的，
+    房间 bot 不读，写进去只会让配置更乱）。返回 (成功房间, 失败详情)。
+    """
+    from app.config import DEFAULT_ROOMS_DIR, update_config_from_dict  # noqa: PLC0415
+
+    subset = {k: v for k, v in body.items()
+              if k in _GENERAL_TO_ROOMS and isinstance(v, dict)}
+    if not subset:
+        return [], []
+    rooms_dir = Path(_ROOMS_BASE_DIR).resolve() / DEFAULT_ROOMS_DIR
+    if not rooms_dir.exists():
+        return [], []
+    applied: list[str] = []
+    failed: list[dict] = []
+    for d in sorted(rooms_dir.iterdir()):
+        cfg = d / "config.yaml"
+        if not cfg.is_file():
+            continue
+        try:
+            if update_config_from_dict(subset, str(cfg)):
+                applied.append(d.name)
+            else:
+                failed.append({"room_id": d.name, "error": "写入失败（详见服务端日志）"})
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"room_id": d.name, "error": str(exc)[:200]})
+    if failed:
+        logger.warning("全局配置应用到房间时失败：%s", failed)
+    return applied, failed
+
+
 @app.post("/api/general_config")
 async def api_save_general_config(request: Request):
-    """保存机器人全局配置到 config.yaml."""
+    """保存机器人全局配置到 config.yaml，并**同步到每个房间**。"""
     try:
         body = await request.json()
     except Exception:
@@ -2661,7 +2793,10 @@ async def api_save_general_config(request: Request):
     err = _save_cfg_or_error(body, _CONFIG_YAML_PATH, "全局配置保存")
     if err is not None:
         return err
-    return {"ok": True}
+    applied, failed = _apply_general_to_rooms(body)
+    hot = sum(1 for rid in applied if _apply_config_to_running_bot(rid) == "instant")
+    return {"ok": True, "applied_rooms": len(applied), "hot_rooms": hot,
+            "failed_rooms": failed}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -2726,32 +2861,100 @@ async def api_update_user(request: Request):
     return {"ok": True}
 
 
+def _admin_count(users: dict) -> int:
+    return sum(1 for v in users.values()
+               if isinstance(v, dict) and v.get("role") == "admin")
+
+
+def _guard_user_deletion(username: str, request: Request | None = None) -> JSONResponse | None:
+    """删除账号前的守卫：不许删掉最后一个管理员，也不许删自己。
+
+    以前两个删除接口都没有守卫：
+      - `/api/admin/users/{u}` 只拦 `username == "admin"` —— 一个几乎从不存在的
+        用户名（它是「改密码」那个 bug 造出来的幽灵账号），真账号一个都没保护到；
+      - `/api/users/{u}` 连这个判断都没有。
+    于是把唯一的管理员删掉 → 没人能登录管理界面，只能去删 users.json 等它重建默认
+    账号；把自己删掉 → 当前会话还在，但下次登录就没有这个用户名了。
+    """
+    users = _load_users()
+    if username not in users:
+        return JSONResponse({"error": "user not found"}, status_code=404)
+    if request is not None:
+        me, _role, _rooms = _user_role(request.cookies.get("session", ""))
+        if me and me == username:
+            return JSONResponse(
+                {"error": "不能删除当前登录的账号（要退出请用「退出登录」，"
+                          "要换密码请用「修改密码」）"}, status_code=400)
+    is_admin = isinstance(users.get(username), dict) \
+        and users[username].get("role") == "admin"
+    if is_admin and _admin_count(users) <= 1:
+        return JSONResponse(
+            {"error": "这是最后一个管理员账号，不能删除（否则没人能再登录）"},
+            status_code=400)
+    return None
+
+
 @app.delete("/api/users/{username}")
-async def api_delete_user(username: str):
+async def api_delete_user(username: str, request: Request):
     """删除用户."""
+    guard = _guard_user_deletion(username, request)
+    if guard is not None:
+        return guard
     users = _load_users()
     users.pop(username, None)
     _save_users(users)
+    _drop_other_sessions(username)
     return {"ok": True}
 
 
 @app.post("/api/users/admin_password")
 async def api_set_admin_password(request: Request):
-    """设置管理员密码（同步到 auth 配置和当前环境变量）."""
+    """把**当前登录的管理员自己**的密码改成新密码。
+
+    以前这里写的是字面量 `users["admin"]` —— 一个几乎从不存在的用户名。
+    实测后果（真 uvicorn + 真 users.json）：
+
+        点「修改管理员密码」→ 200 {"ok": true}，界面显示「✅ 密码已更新」
+        users.json 变成 ['ayabot', 'admin']       ← 凭空多出一个 admin 账号
+        ayabot/旧密码   → 200  ← 旧密码照样能登录（用户的密码压根没变）
+        ayabot/新密码   → 403  ← 用户刚设的密码对原账号无效
+        admin/新密码    → 200  ← 新密码只对那个凭空出现的账号有效
+
+    也就是说「改密码」实际做的是「悄悄新建一个 admin 管理员」。同一个错误还留在
+    `api_admin_delete_user` 里（`if username == "admin": cannot delete admin`）——
+    那条守卫保护的正是这个幽灵账号，真账号一个都没保护到。
+    """
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "bad request"}, status_code=400)
-    new_pass = body.get("password", "").strip()
+    new_pass = str(body.get("password", "") or "").strip()
     if len(new_pass) < 4:
         return JSONResponse({"error": "password too short"}, status_code=400)
 
-    global AUTH_PASS
+    token = request.cookies.get("session", "")
+    username, role, _ = _user_role(token)
+    if not username:
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    if role != "admin":
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+
     users = _load_users()
-    users["admin"] = {"password_hash": _hash_password(new_pass), "role": "admin", "allowed_rooms": []}
+    if username not in users:
+        # config.yaml 里的默认账号还没落进 users.json（极少见），补一条再改
+        users[username] = {"role": "admin", "allowed_rooms": []}
+    users[username]["password_hash"] = _hash_password(new_pass)
+    users[username]["must_reset_password"] = False
     _save_users(users)
-    AUTH_PASS = new_pass  # 立即生效
-    return {"ok": True}
+
+    # 改完密码要把**其它**会话踢掉（别人用旧密码登录的会话不能继续有效），
+    # 当前这个会话留着，否则用户刚改完密码就被弹回登录页。
+    dropped = _drop_other_sessions(username, keep=token)
+    logger.info("管理员 %s 修改了自己的密码，踢掉其它 %d 个会话", username, dropped)
+    # 不再写 AUTH_PASS：users.json 是唯一事实来源。AUTH_PASS 只在
+    # 「这个用户名在 users.json 里没有条目」时兜底（见 api_login），
+    # 跟着改会让**配置文件里的旧密码**在删库之后又能登进来。
+    return {"ok": True, "username": username, "dropped_sessions": dropped}
 
 
 # ── New Admin User Management API ──
@@ -2816,6 +3019,7 @@ async def api_admin_update_user(username: str, request: Request):
         if len(password) < 4:
             return JSONResponse({"error": "password too short"}, status_code=400)
         users[username]["password_hash"] = _hash_password(password)
+        users[username]["must_reset_password"] = False
 
     if "role" in body:
         role = body["role"]
@@ -2825,19 +3029,27 @@ async def api_admin_update_user(username: str, request: Request):
         users[username]["allowed_rooms"] = body["allowed_rooms"]
 
     _save_users(users)
+    if password:
+        # 管理员重置了某人的密码 → 那个人用旧密码登录的会话必须立刻失效
+        _drop_other_sessions(username)
     return {"ok": True}
 
 
 @app.delete("/api/admin/users/{username}")
-async def api_admin_delete_user(username: str):
-    """管理员删除用户（不能删除自己）. """
-    if username == "admin":
-        return JSONResponse({"error": "cannot delete admin"}, status_code=400)
+async def api_admin_delete_user(username: str, request: Request):
+    """管理员删除用户（不能删自己 / 不能删最后一个管理员）.
+
+    以前的守卫是 `if username == "admin": 400` —— 硬编码一个几乎不存在的用户名
+    （「改密码」那个 bug 造出来的幽灵账号）。真正的风险它一个都没挡住：
+    把唯一的管理员删掉就再也没人能登录管理界面。
+    """
+    guard = _guard_user_deletion(username, request)
+    if guard is not None:
+        return guard
     users = _load_users()
-    if username not in users:
-        return JSONResponse({"error": "user not found"}, status_code=404)
     users.pop(username, None)
     _save_users(users)
+    _drop_other_sessions(username)
     return {"ok": True}
 
 
@@ -2886,12 +3098,16 @@ async def api_user_change_password(request: Request):
         _save_users(users)
         # 更新当前session
         _SESSIONS[token] = (time.time() + _SESSION_TIMEOUT, new_username, role, body.get("allowed_rooms", []))
+        # 旧用户名的其它会话必须失效（改密码/改名后旧凭证不能继续用）
+        _drop_other_sessions(username)
+        _drop_other_sessions(new_username, keep=token)
         return {"ok": True, "must_reset_password": False, "new_username": new_username}
     else:
         users[username]["password_hash"] = _hash_password(new_password)
         users[username]["must_reset_password"] = False
         _save_users(users)
-        return {"ok": True, "must_reset_password": False}
+        dropped = _drop_other_sessions(username, keep=token)
+        return {"ok": True, "must_reset_password": False, "dropped_sessions": dropped}
 
 
 # ══════════════════════════════════════════════════════════════
@@ -4028,10 +4244,17 @@ async def api_start_room(room_id: str):
 @app.post("/api/rooms/{room_id}/stop")
 async def api_stop_room(room_id: str):
     """停止房间 Bot（同时清理同进程和子进程）。"""
+    # **先把「期望状态」写成 false，再去停进程**。
+    # 反过来的话：`stop_room_async` 一旦抛异常 → desired 仍留在 true →
+    # 20 秒后 `_supervise_loop` 看到「期望运行但没在跑」→ 当成崩溃自动重启 →
+    # 用户看到的就是「点了停止，过一会儿又开始发弹幕了」。
+    mark_ok = _mark_desired(room_id, False)
     await stop_room_async(room_id)
-    _mark_desired(room_id, False)
     _save_room_states()
-    return {"ok": True, "status": "stopped"}
+    warn = _persist_warning(room_id, mark_ok, "停止", stopping=True)
+    if warn:
+        logger.warning("room %s 停止后期望状态没能落盘：%s", room_id, warn)
+    return {"ok": True, "status": "stopped", "persist_warning": warn}
 
 
 @app.post("/api/rooms/{room_id}/restart")
@@ -4245,7 +4468,11 @@ async def api_save_room_config(room_id: str, request: Request):
     if err is not None:
         logger.warning("房间 %s 配置保存失败", room_id)
         return err
-    return {"ok": True}
+    # 让正在跑的 Bot **立刻**用上新配置。
+    # 光靠热重载轮询也行（心跳 15 秒一次），但用户点完「保存」再看到机器人还在发
+    # 欢迎，会直接判定「改了没用」。同进程模式能马上重载，所以这里直接叫它。
+    hot = _apply_config_to_running_bot(room_id)
+    return {"ok": True, "hot_applied": hot}
 
 
 @app.get("/api/rooms/{room_id}/config/export")
@@ -4285,6 +4512,37 @@ async def api_room_config_import(room_id: str, request: Request):
 # ══════════════════════════════════════════════════════════════
 #  房间级 API 外部接口配置
 # ══════════════════════════════════════════════════════════════
+
+
+def _apply_config_to_running_bot(room_id: str) -> str:
+    """让**正在跑**的机器人立刻重读配置。返回给前端的状态串。
+
+    - `"instant"`：同进程模式，已经当场重载了；
+    - `"pending"`：子进程模式，它自己的心跳循环最多 15 秒会重载；
+    - `"not_running"`：房间没在跑，下次启动自然用新配置。
+
+    为什么要有这个函数：`self.config` 以前是构造时的快照、永不重读，
+    用户在界面上关掉欢迎/改关键词/关致谢，保存后机器人**照旧按老配置跑**，
+    而界面上写着「已保存」——用户的原话是「更改设置都没用」。
+    """
+    try:
+        from app.process_manager import _inproc_bots  # noqa: PLC0415
+
+        entry = _inproc_bots.get(room_id)
+        if entry is not None:
+            holder = entry[0] if isinstance(entry, tuple) else {}
+            robot = holder.get("robot") if isinstance(holder, dict) else None
+            if robot is not None and hasattr(robot, "reload_config"):
+                robot.reload_config()
+                return "instant"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("room %s 配置热应用失败（子进程会在心跳里重载）：%s", room_id, exc)
+    try:
+        if room_status(room_id) == "running":
+            return "pending"
+    except Exception:  # noqa: BLE001
+        pass
+    return "not_running"
 
 
 def _save_cfg_or_error(body: dict, path: str, what: str) -> JSONResponse | None:
@@ -8889,11 +9147,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
                     </select>
                     <button v-if="applyBotTemplate" @click="applyTemplateToBot" class="bg-purple-500 hover:bg-purple-600 text-white px-2.5 py-1 rounded text-xs">应用</button>
                     <span v-if="roomSaveMsg" class="text-sm" :class="roomSaveOk ? 'text-green-600' : 'text-red-500'">{{ roomSaveMsg }}</span>
-                    <span v-if="roomSaveOk" class="text-xs text-yellow-600">💡 更改配置后需重启机器人才能生效</span>
+                    <span v-if="roomSaveOk" class="text-xs text-yellow-600">💡 保存后对正在运行的机器人自动生效（端口 / 数据库路径 / 房间号变更需重启）</span>
                     <span v-if="applyTemplateMsg" class="text-xs" :class="applyTemplateOk ? 'text-green-600' : 'text-red-500'">{{ applyTemplateMsg }}</span>
                 </div>
                 <div class="flex items-center gap-3 mt-2 flex-wrap">
                     <button v-if="selectedRoom" @click="restartSingleBot(selectedRoom.room_id)" class="bg-yellow-500 hover:bg-yellow-600 text-white px-3 py-2 rounded text-sm text-xs">🔄 重启此机器人</button>
+                    <!-- 详情页以前**没有**停止按钮：用户想停只能回房间列表找，
+                         找不到就会去点「重启」再等它自己停，然后来报「点停止没用」。 -->
+                    <button v-if="selectedRoom" @click="stopRoom(selectedRoom.room_id)" class="bg-red-500 hover:bg-red-600 text-white px-3 py-2 rounded text-sm text-xs">⏹ 停止此机器人</button>
                     <button @click="editRoomConfig(selectedRoom?.room_id)" class="bg-gray-200 hover:bg-gray-300 text-gray-700 px-3 py-2 rounded text-sm text-xs">🔄 刷新</button>
                 </div>
             </div>
@@ -11856,8 +12117,18 @@ createApp({
                 if (!res.ok) throw new Error((await res.text()).slice(0,80));
                 const data = await res.json();
                 if (data.ok) {
-                    cfgSaveMsg.value = '已保存（重启后生效）';
-                    cfgSaveOk.value = true;
+                    // 说的是**真实**效果：以前这里永远写「已保存（重启后生效）」，
+                    // 而这些开关只写到了根 config.yaml，房间读的是自己的那份 ——
+                    // 重启也不会生效，用户只会觉得「改了没用 / 还在发欢迎」。
+                    const n = data.applied_rooms || 0;
+                    const hot = data.hot_rooms || 0;
+                    const bad = (data.failed_rooms || []).length;
+                    let msg = `✅ 已保存，并应用到 ${n} 个房间`;
+                    if (hot) msg += `（${hot} 个正在运行的机器人立即生效）`;
+                    else if (n) msg += '（机器人最多 15 秒内自动生效）';
+                    if (bad) msg += `；${bad} 个房间写入失败，见服务端日志`;
+                    cfgSaveMsg.value = msg;
+                    cfgSaveOk.value = bad === 0;
                 } else {
                     cfgSaveMsg.value = '保存失败';
                     cfgSaveOk.value = false;
@@ -12017,7 +12288,20 @@ createApp({
                     method: 'POST', credentials: 'include',
                 });
                 if (!res.ok) throw new Error((await res.text()).slice(0,80));
+                const data = await res.json().catch(() => ({}));
+                // 期望状态没落盘时**必须说出来**：那意味着守护进程/重启后
+                // 这个房间还会自己跑起来（用户看到的就是「点了停止还在发弹幕」）。
+                if (data && data.persist_warning) alert(data.persist_warning);
                 await loadRooms();
+                // **停完要看一眼结果**：以前不管停没停成都只刷新列表，
+                // 机器人其实是子进程/孤儿进程时用户完全不知情，只看到「还在发弹幕」。
+                const rr = (rooms.value || []).find(r => r.room_id === roomId);
+                if (rr && rr.status === 'running') {
+                    alert('⚠️ 已经发出停止指令，但这个房间**仍在运行**。\n\n'
+                        + '常见原因：同一份目录开了第二个 Ayabot（会各自管一个机器人）、'
+                        + '或者进程没能退出。\n请再点一次停止；仍然不行就关掉所有 Ayabot '
+                        + '窗口后在任务管理器里结束残留的 Ayabot / python 进程。');
+                }
             } catch(e) { alert('停止失败: ' + e.message); }
         }
         async function deleteRoom(roomId, name) {
@@ -12105,7 +12389,15 @@ createApp({
                 if (!res.ok) throw new Error((await res.text()).slice(0,80));
                 const data = await res.json();
                 if (data.ok) {
-                    roomSaveMsg.value = '✅ 已保存';
+                    // 告诉用户改动**有没有真的生效**。
+                    // 以前这里永远只说「已保存」，而运行中的机器人拿的是构造时的
+                    // 配置快照，保存完照旧发欢迎 —— 用户判定「改了没用」。
+                    const hot = data.hot_applied;
+                    roomSaveMsg.value = hot === 'instant'
+                        ? '✅ 已保存，并对正在运行的机器人立即生效'
+                        : (hot === 'pending'
+                            ? '✅ 已保存（机器人最多 15 秒内自动生效）'
+                            : '✅ 已保存（房间没在运行，下次启动生效）');
                     roomSaveOk.value = true;
                     await loadRooms();
                 } else {

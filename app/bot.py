@@ -26,7 +26,7 @@ from bilibili_api.utils.danmaku import Danmaku
 
 from .auth import _credential_fingerprint
 from .config import (AppConfig, HEARTBEAT_FILE, KeywordRule, atomic_write_text,
-                     norm_path)
+                     load_config, norm_path, update_config_from_dict)
 from .gift_v2 import decode_send_gift_v2
 from .storage import GiftEvent, StatsStore
 
@@ -99,14 +99,32 @@ class OutboundMessage:
     retry_count: int = 0
 
 
+def _keyword_rule_count(cfg: Any) -> int:
+    """`features.keyword_reply.rules` 有几条（形状不对就当 0 条，别抛）。"""
+    try:
+        kr = getattr(cfg.features, "keyword_reply", None)
+        rules = getattr(kr, "rules", None) if kr is not None else None
+        return len(rules) if isinstance(rules, (list, tuple)) else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 class LiveRobot:
     def __init__(
         self,
         config: AppConfig,
         credential: Optional[Credential] = None,
         auth: Any = None,
+        config_path: Optional[str] = None,
     ) -> None:
         self.config = config
+        #: 这份配置是从哪个文件读出来的。有它才能在 WebUI 保存后**热重载** ——
+        #: 以前 `self.config` 是构造时的快照，永远不重读：用户在界面上关掉欢迎、
+        #: 改关键词、关致谢，保存后要点「重启」才生效，而界面上没有任何提示。
+        #: 用户的原话就是「我点了停止或者更改设置都没用，还会一直发弹幕欢迎之类的」。
+        self._config_path: Optional[str] = str(config_path) if config_path else None
+        self._config_mtime: float = self._stat_config_mtime()
+        self._config_reloads: int = 0
         self.logger = logging.getLogger("bili-live-robot")
         # AuthManager（可选）：用于凭证失效后引导重新登录 / 热更新凭证
         self.auth = auth
@@ -258,6 +276,110 @@ class LiveRobot:
         # 根据配置设置时区（影响时段模板匹配）
         set_bot_timezone(config.runtime.timezone)
         self.logger.info("bot uid set to %s (config=%s)", self._bot_uid, config.credential.dedeuserid)
+
+    # ── 配置热重载（WebUI 保存 / 手改 config.yaml 之后不用重启） ──────────
+
+    #: 这些字段改了**必须重启**才生效（端口、库路径、连哪个房间、用哪份凭证）。
+    #: 命中时只记一条 WARNING 点名，不要为了「热更新」把正在跑的连接拆了。
+    _RESTART_ONLY_FIELDS = (
+        ("room_display_id", lambda c: c.room_display_id),
+        ("storage.sqlite_path", lambda c: c.storage.sqlite_path),
+        ("account_uid", lambda c: getattr(c, "account_uid", "")),
+        ("auth.credential_store_path",
+         lambda c: getattr(getattr(c, "auth", None), "credential_store_path", "")),
+        ("web_ui.host", lambda c: c.web_ui.host),
+        ("web_ui.port", lambda c: c.web_ui.port),
+    )
+
+    def _stat_config_mtime(self) -> float:
+        """config.yaml 的 mtime（读不到就 0.0）。"""
+        path = getattr(self, "_config_path", None)
+        if not path:
+            return 0.0
+        try:
+            return Path(path).stat().st_mtime
+        except OSError:
+            return 0.0
+
+    def reload_config(self) -> bool:
+        """重新读 config.yaml 并热应用到当前 Bot。
+
+        返回 True 表示配置被替换（或确有变化）。**读不出来时保持旧配置**：
+        用户存了一份写坏的 YAML，机器人继续按旧配置跑，比整个房间崩掉好得多
+        （`load_config` 的 ConfigError 里带文件名 + 行号，日志能直接定位）。
+
+        不能热更新的字段（端口、库路径、房间号、凭证路径）只记 WARNING，
+        因为它们一旦变了就需要重建连接/重开库 —— 但**其它字段照样应用**，
+        否则「改个欢迎词」也会被一个无关字段挡住。
+        """
+        path = getattr(self, "_config_path", None)
+        if not path:
+            return False
+        try:
+            new_cfg = load_config(path)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning(
+                "配置热重载失败，继续使用加载时的配置（%s）：%s", path, exc)
+            # 记下 mtime，避免每个心跳都重试同一个坏文件刷日志
+            self._config_mtime = self._stat_config_mtime()
+            return False
+
+        changed_hard = []
+        for label, getter in self._RESTART_ONLY_FIELDS:
+            try:
+                if getter(new_cfg) != getter(self.config):
+                    changed_hard.append(label)
+            except Exception:  # noqa: BLE001
+                continue
+
+        old_poll = getattr(self.config.runtime, "poll_interval_seconds", None)
+        self.config = new_cfg
+        self._config_mtime = self._stat_config_mtime()
+        self._config_reloads += 1
+
+        # 副作用：时区 / 唤醒词是模块级全局，必须跟着换
+        try:
+            set_bot_timezone(new_cfg.runtime.timezone)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("热重载：设置时区失败：%s", exc)
+        try:
+            _set_wake_word(getattr(new_cfg.llm, "wake_word", "ayabot"))
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("热重载：设置唤醒词失败：%s", exc)
+
+        new_poll = getattr(new_cfg.runtime, "poll_interval_seconds", None)
+        # 日志级别是「挂 handler 那一刻定死」的，热重载必须显式改掉，
+        # 否则界面上从 INFO 改成 DEBUG 后日志里一条 DEBUG 都不会多。
+        try:
+            from app.logutil import set_room_log_level  # noqa: PLC0415
+
+            level = getattr(logging, str(new_cfg.runtime.log_level or "INFO").upper(),
+                            logging.INFO)
+            if set_room_log_level(str(new_cfg.room_display_id), level):
+                self.logger.info("日志级别已按新配置调整为 %s",
+                                 logging.getLevelName(level))
+        except Exception as exc:  # noqa: BLE001
+            self.logger.warning("热重载：调整日志级别失败：%s", exc)
+        self.logger.info(
+            "配置已热重载（第 %d 次）：欢迎=%s 致谢=%s 关键词规则=%d 条%s",
+            self._config_reloads,
+            "开" if new_cfg.features.welcome_enabled else "关",
+            "开" if new_cfg.features.thanks_enabled else "关",
+            _keyword_rule_count(new_cfg),
+            f"，轮询间隔 {old_poll}→{new_poll}s" if old_poll != new_poll else "",
+        )
+        if changed_hard:
+            self.logger.warning(
+                "配置里这些字段改了但**需要重启房间**才生效：%s"
+                "（连接/数据库已按旧值建立，热切换会丢事件）", "、".join(changed_hard))
+        return True
+
+    def _maybe_reload_config(self) -> None:
+        """mtime 变了就热重载。心跳里每 15 秒调一次，用户最多等一个心跳。"""
+        if not getattr(self, "_config_path", None):
+            return
+        if self._stat_config_mtime() != self._config_mtime:
+            self.reload_config()
 
     async def run(self) -> None:
         self.logger.info(
@@ -463,6 +585,12 @@ class LiveRobot:
     async def _heartbeat_loop(self) -> None:
         ticks = 0
         while True:
+            # 先看配置文件有没有被改过（WebUI 保存 / 手改 config.yaml）：
+            # 只在心跳里做，是因为它是唯一「一定会周期跑」的协程；
+            # 频率 15 秒，用户改完设置最多等一个心跳就生效。
+            # 以前 `self.config` 是构造时的快照、永不重读 —— 用户必须点「重启」
+            # 才生效，而界面上没有任何提示（用户原话「改了设置都没用」）。
+            self._maybe_reload_config()
             self.write_heartbeat()
             ticks += 1
             # 每 40 个心跳（约 10 分钟）打一条事件汇总。
@@ -1006,40 +1134,72 @@ class LiveRobot:
         self._danmaku = None
         self._danmaku_task = None
 
+    def _now_ts(self) -> float:
+        """当前时间戳。单独抽出来是为了让自检脚本能替换时钟
+        （`_periodic_message_loop` 的「到点没到点」判断必须可测，
+        否则只能真的等 30 秒以上才能验证一次）。"""
+        return time.time()
+
     async def _periodic_message_loop(self) -> None:
-        """定时发送提醒消息（支持多模板随机+时段）。"""
-        if not self.config.features.periodic_message_enabled:
-            return
-        interval = max(self.config.features.periodic_message_interval_seconds, 30)
+        """定时发送提醒消息（支持多模板随机+时段）。
 
-        # 收集可用的定时消息模板
-        periodic_texts: list[str] = []
-        pm_list = self.config.features.periodic_messages_list
-        if pm_list:
-            # 多模板列表，运行时按时段过滤 + 随机
-            pass  # 在循环内处理
-        elif self.config.features.periodic_message_template:
-            # 旧版单模板
-            periodic_texts = [self.config.features.periodic_message_template]
+        **配置每轮都重读**。以前这里把 `interval` / `pm_list` / `periodic_texts`
+        在任务启动时抓到局部变量里就再也不看配置了，于是：
 
-        if not periodic_texts and not pm_list:
-            self.logger.info("periodic message disabled: no template configured")
-            return
+          - 用户在界面上关掉「定时消息」→ 它**继续按老模板、老间隔发弹幕**
+            （这就是「点了停止/改了设置，机器人还在一直发」的另一种形态）；
+          - 改模板内容、改间隔 → 保存后完全没反应，要重启机器人；
+          - 启动时恰好没配模板 → 整个任务直接 return，之后配上也不会有任何消息。
 
-        self.logger.info("periodic message loop started: interval=%ds templates=%s", interval,
-                         len(pm_list) if pm_list else len(periodic_texts))
+        现在每轮都从 `self.config` 现读（配置热重载会替换整个对象），
+        关闭/开启/改间隔/换模板都在一个轮询周期内生效。
+        """
+        _RECHECK = 30.0          # 关闭或无模板时的复查间隔（不让循环忙等）
+        last_send = self._now_ts()  # 从现在开始计时，避免启动后立刻刷一条
+        logged_state: tuple | None = None
         while True:
-            await asyncio.sleep(interval)
+            feats = self.config.features
+            enabled = bool(feats.periodic_message_enabled)
+            try:
+                interval = max(int(feats.periodic_message_interval_seconds or 0), 30)
+            except (TypeError, ValueError):
+                interval = 600
+            pm_list = feats.periodic_messages_list or []
+            single = feats.periodic_message_template or ""
+            has_any = bool(pm_list) or bool(single)
+
+            state = (enabled, interval, len(pm_list), bool(single))
+            if state != logged_state:
+                if not enabled:
+                    self.logger.info("定时消息：已关闭（不会再发送）")
+                elif not has_any:
+                    self.logger.info("定时消息：没有配置模板，暂停发送")
+                else:
+                    self.logger.info(
+                        "定时消息：已启用 interval=%ds templates=%s",
+                        interval, len(pm_list) if pm_list else 1)
+                logged_state = state
+
+            if not enabled or not has_any:
+                await asyncio.sleep(_RECHECK)
+                continue
+
+            wait = interval - (self._now_ts() - last_send)
+            if wait > 0:
+                # 分段睡：期间配置改了（换间隔/关闭）也能在一个复查周期内响应
+                await asyncio.sleep(min(wait, _RECHECK))
+                continue
+            last_send = self._now_ts()
+
             if self._danmaku is None:
-                continue  # 不在直播，跳过
+                continue  # 不在直播，跳过这一轮
 
             text = None
             if pm_list:
                 # 新版：按时段过滤后随机
                 text = _pick_template_from_list(pm_list, logger=self.logger)
-            if not text and periodic_texts:
-                # 旧版：随机选一条
-                text = random.choice(periodic_texts)
+            if not text and single:
+                text = single
             if not text:
                 continue
 
@@ -1049,6 +1209,9 @@ class LiveRobot:
             await self._msg_queue.put(OutboundMessage(text=text, reply_uid=None))
 
     async def _message_worker(self) -> None:
+        # `min_interval` 每轮现读配置（下面 while 里），不再在任务启动时抓死：
+        # 用户在界面上把「发送间隔」从 3 秒改成 10 秒，以前要重启机器人才生效，
+        # 而这条限制正是防 B站 限流用的 —— 改大了不生效等于配置白填。
         min_interval = max(self.config.rate_limit.send_interval_seconds, 0.1)
         max_retries_per_msg = 3
         last_sent = 0.0
@@ -1062,6 +1225,13 @@ class LiveRobot:
             # Remove from pending set (no longer pending)
             # 注意要在改 text 之前释放，键里带收件人 uid
             self._pending_texts.discard((msg.text, msg.reply_uid))
+
+            # 发送间隔跟着配置走：没在退避时用配置值，退避中的值更大就别降回去
+            _cfg_min = max(getattr(self.config.rate_limit, "send_interval_seconds", 0.1), 0.1)
+            if consecutive_fails == 0:
+                current_interval = _cfg_min
+            else:
+                current_interval = max(current_interval, _cfg_min)
 
             # ── 关键词过滤（最外层，覆盖所有消息类型）──
             filtered = self._apply_keyword_filter(msg.text)
@@ -2131,22 +2301,54 @@ class LiveRobot:
             return
 
         if name == "welcome_on":
-            self.config.features.welcome_enabled = True
-            await self._enqueue_reply(text="已开启欢迎", reply_uid=uid)
+            await self._set_welcome_feature("welcome_enabled", True, "已开启欢迎", uid)
             return
 
         if name == "welcome_off":
-            self.config.features.welcome_enabled = False
-            await self._enqueue_reply(text="已关闭欢迎", reply_uid=uid)
+            await self._set_welcome_feature("welcome_enabled", False, "已关闭欢迎", uid)
             return
 
         if name == "welcome_text":
             if not arg:
                 await self._enqueue_reply(text="用法：#欢迎 词 <欢迎词模板>", reply_uid=uid)
                 return
-            self.config.features.welcome_template = arg
-            await self._enqueue_reply(text="欢迎词已更新", reply_uid=uid)
+            await self._set_welcome_feature("welcome_template", arg, "欢迎词已更新", uid)
             return
+
+    async def _set_welcome_feature(self, key: str, value: Any, ok_text: str,
+                                   uid: int) -> None:
+        """弹幕命令改欢迎配置：**必须落盘**，不能只改内存。
+
+        以前 `#欢迎:开/关` 和 `#欢迎 词 ...` 只改 `self.config.features.*`：
+          - 用户在直播间里关了欢迎 → 重启机器人后 config.yaml 里还是 true，
+            **欢迎又回来了**（用户："为什么关了还发"）；
+          - 反过来说，内存和磁盘成了两份事实来源：任何一次配置热重载
+            （WebUI 保存 / 手改 yaml）都会把命令改的值覆盖回去。
+        现在写回 config.yaml（走和 WebUI 同一个 `update_config_from_dict`，
+        只 merge 这一个键，不动别的字段和掩码密钥），成功后才更新内存。
+        写盘失败时明确回「没保存成功」，不要把「内存改了」当成成功。
+        """
+        path = getattr(self, "_config_path", None)
+        if not path:
+            # 没有配置文件路径（自检脚本 / 纯内存构造）→ 保持旧行为，只改内存
+            setattr(self.config.features, key, value)
+            await self._enqueue_reply(text=ok_text, reply_uid=uid)
+            return
+        try:
+            saved = update_config_from_dict({"features": {key: value}}, path)
+        except Exception as exc:  # noqa: BLE001
+            self.logger.error("写回配置失败（%s）：%s", path, exc)
+            saved = False
+        if not saved:
+            await self._enqueue_reply(
+                text=f"没保存成功（{key}={value}），请到网页版改：配置文件写入失败",
+                reply_uid=uid)
+            self.logger.error("#欢迎 设置没能写进 %s（%s=%s）", path, key, value)
+            return
+        setattr(self.config.features, key, value)
+        # 写盘会改 mtime，同步一下，避免下一个心跳又热重载一次（把刚设的值再读一遍）
+        self._config_mtime = self._stat_config_mtime()
+        await self._enqueue_reply(text=ok_text, reply_uid=uid)
 
     def _bump_event_count(self, event_type: str) -> None:
         """统计事件类型出现次数，并记下「礼物类但不认识」的名字。

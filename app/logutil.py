@@ -133,6 +133,27 @@ def drop_tracked(room_id: str) -> None:
     remove_room_log_handlers(_INSTALLED.pop(str(room_id), []))
 
 
+def set_room_log_level(room_id: str, level: int) -> bool:
+    """把这个房间已挂上的日志 handler 改成新的级别，返回是否改到了。
+
+    为什么需要：日志级别是在 `install_tracked(..., level=...)` 那一刻定死的。
+    用户在「机器人配置」里把 INFO 改成 DEBUG（或者反过来），保存后配置确实变了、
+    热重载也确实读到了新值，但**已经挂着的 handler 还是老级别** —— 界面上一切正常，
+    日志里却一条 DEBUG 都不多。这就是「改了设置没用」的又一种形态。
+
+    只动这个房间自己的 handler；根 logger 只在需要放宽时下调（不放宽其它房间）。
+    """
+    handlers = _INSTALLED.get(str(room_id)) or []
+    if not handlers:
+        return False
+    for h in handlers:
+        h.setLevel(level)
+    root = logging.getLogger()
+    if level < root.level:
+        root.setLevel(level)
+    return True
+
+
 def remove_room_log_handlers(handlers: list[logging.Handler]) -> None:
     """摘掉并关闭 handler。
 

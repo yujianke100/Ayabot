@@ -988,62 +988,149 @@ def _section(cfg: dict[str, Any], name: str) -> dict[str, Any]:
     return sec
 
 
+def _merge_section(cfg: dict[str, Any], name: str, values: Any,
+                   drop_secrets: bool = False) -> None:
+    """把 `values` merge 进 `cfg[name]` 这个段（对畸形形状更宽容，但不静默吞掉）。
+
+    以前的写法是 `_section(cfg, name).update(raw[name])`：
+
+      - `xxx: null` → `update(None)` 抛 TypeError → 外层吞成 `return False`
+        （保存失败，但用户看不到任何原因）；
+      - `xxx: []` → `update([])` 是**空操作**，返回 True —— 界面说「已保存」，
+        磁盘上什么都没变；
+      - 更危险的是 `_section()` 在段不是 dict 时会先把它**换成空 dict** 再写回去：
+        一次畸形请求就能把整段（欢迎词、关键词、致谢模板、LLM 密钥）全部清空，
+        然后 dump 落盘。
+
+    现在：dict 正常 merge；None 明确跳过并记 warning（用户的直觉是「没写」，
+    不是「清空这一整段」）；其它非 dict 抛 ValueError 让调用方回 500。
+    """
+    if values is None:
+        logging.getLogger("config").warning(
+            "配置保存：%s 段是 null，已跳过（不会清空现有设置）", name)
+        return
+    if not isinstance(values, dict):
+        raise ValueError(f"{name} 段必须是键值对，收到 {type(values).__name__}")
+    payload = _drop_masked_secrets(values) if drop_secrets else values
+    _section(cfg, name).update(payload)
+
+
+def _apply_feature_section(cfg: dict[str, Any], feats: Any) -> None:
+    """`features` 段的 merge（见 `_merge_section`）。保留这个名字给自检脚本认。"""
+    _merge_section(cfg, "features", feats)
+
+
+#: config.yaml「读-改-写」的进程内互斥锁（按文件路径）。
+#:
+#: 为什么必须有：`update_config_from_dict` 是「读全文 → merge → 全量重写」。
+#: 两个请求同时进来时，后写的那个基于**旧内容**覆盖前一个的结果 —— 实测 4 个
+#: 线程各写一个 features 键，**丢了 2 个**（写成功了、界面说保存了、磁盘上是别人的值）。
+#:
+#: 这条路径现在比过去更热：保存房间配置会顺带热应用、保存「全局配置」会一次写
+#: 4 个房间、弹幕 `#欢迎:关` 也会写同一个文件。所以必须串行化。
+_CONFIG_WRITE_LOCKS: dict[str, Any] = {}
+_CONFIG_WRITE_LOCKS_GUARD = __import__("threading").Lock()
+
+
+def _config_write_lock(path: str) -> Any:
+    """取某个 config.yaml 的互斥锁（惰性创建）。"""
+    import threading
+
+    key = str(__import__("os").path.abspath(path))
+    with _CONFIG_WRITE_LOCKS_GUARD:
+        lock = _CONFIG_WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _CONFIG_WRITE_LOCKS[key] = lock
+        return lock
+
+
+#: 写配置文件时自动加在顶部的说明。
+#: PyYAML 的 `dump` **不保留注释**（要保留得上 ruamel.yaml）。用户在手改的
+#: config.yaml 里写的说明、自己排的键顺序，每从界面保存一次就全没了 ——
+#: 实测 3 行注释全丢、`anchor_uid` 被挪到最前面、`features` 里的键按字母重排。
+#: 既然做不到保留，至少要**告诉用户**，别让他们以为文件被别的程序搞坏了。
+_CONFIG_AUTOGEN_HEADER = (
+    "# ⚠️ 这个文件由 Ayabot 自动维护：从网页界面保存配置时会**整份重写**，\n"
+    "#    手写的注释和键顺序不会被保留。要留备注请写在同目录的 NOTES.md。\n"
+    "#    本文件每次改写前会把上一版备份成 config.yaml.bak。\n"
+)
+
+
 def update_config_from_dict(raw: dict[str, Any], cfg_path: str) -> bool:
-    """从 dict 更新 config.yaml (覆盖写入).
+    """从 dict 更新 config.yaml（覆盖写入）。
 
     配置文件本身读不出来（YAML 语法错、根节点不是键值对）时抛 `ConfigError`，
     消息里带文件名/行号 —— 这种不能"静默失败"，否则用户会以为按钮没反应。
     其它意外返回 False。
+
+    三条硬约束（都是实测出来的）：
+
+    1. **整个「读-改-写」必须在锁里**：否则并发保存互相覆盖（4 线程丢 2 个更新）。
+    2. **没有实际变化就不要写盘**：写盘会改 mtime → 触发热重载 → 又会重读配置。
+       无谓重写还会把 `.bak` 覆盖成「和现在一样的内容」，用户的最后一版好配置就没了。
+    3. **写盘前必须重新读一次**：锁保证同一进程内串行；重读保证「上一次写进来
+       的内容」不会被我这次基于旧快照的写覆盖掉。
     """
-    try:
-        import yaml
-        from pathlib import Path
+    lock = _config_write_lock(cfg_path)
+    with lock:
+        try:
+            import yaml
+            from pathlib import Path
 
-        # _read_yaml 会校验「根节点必须是键值对」并把 YAMLError 变成可读的 ConfigError
-        existing = _read_yaml(Path(cfg_path))
+            # _read_yaml 会校验「根节点必须是键值对」并把 YAMLError 变成可读的 ConfigError
+            # **必须在锁内读**：锁外读进来的可能是别的线程马上要覆盖掉的旧内容。
+            existing = _read_yaml(Path(cfg_path))
 
-        if "cooldown" in raw:
-            _section(existing, "cooldown").update(raw["cooldown"])
-        if "rate_limit" in raw:
-            _section(existing, "rate_limit").update(raw["rate_limit"])
-        if "features" in raw:
-            _section(existing, "features").update(raw["features"])
-        if "templates" in raw:
-            _section(existing, "features").update(raw["templates"])
-        if "room_display_id" in raw:
-            existing["room_display_id"] = raw["room_display_id"]
-        if "anchor_uid" in raw:
-            existing["anchor_uid"] = raw["anchor_uid"]
-        if "bot_name" in raw:
-            _section(existing, "web_ui")["bot_name"] = raw["bot_name"]
-        if "account_uid" in raw:
-            existing["account_uid"] = raw["account_uid"]
-        if "room_name" in raw:
-            existing["room_name"] = raw["room_name"]
-        if "web_ui" in raw:
-            _section(existing, "web_ui").update(_drop_masked_secrets(raw["web_ui"]))
-        if "keyword_reply" in raw:
-            _section(existing, "features")["keyword_reply"] = raw["keyword_reply"]
-        if "custom_fortunes" in raw:
-            existing["custom_fortunes"] = raw["custom_fortunes"]
-        if "llm" in raw:
-            _section(existing, "llm").update(_drop_masked_secrets(raw["llm"]))
-        if "runtime" in raw:
-            _section(existing, "runtime").update(raw["runtime"])
+            if "cooldown" in raw:
+                _merge_section(existing, "cooldown", raw["cooldown"])
+            if "rate_limit" in raw:
+                _merge_section(existing, "rate_limit", raw["rate_limit"])
+            if "features" in raw:
+                _apply_feature_section(existing, raw["features"])
+            if "templates" in raw:
+                _merge_section(existing, "features", raw["templates"])
+            if "room_display_id" in raw:
+                existing["room_display_id"] = raw["room_display_id"]
+            if "anchor_uid" in raw:
+                existing["anchor_uid"] = raw["anchor_uid"]
+            if "bot_name" in raw:
+                _section(existing, "web_ui")["bot_name"] = raw["bot_name"]
+            if "account_uid" in raw:
+                existing["account_uid"] = raw["account_uid"]
+            if "room_name" in raw:
+                existing["room_name"] = raw["room_name"]
+            if "web_ui" in raw:
+                _merge_section(existing, "web_ui", raw["web_ui"], drop_secrets=True)
+            if "keyword_reply" in raw:
+                _section(existing, "features")["keyword_reply"] = raw["keyword_reply"]
+            if "custom_fortunes" in raw:
+                existing["custom_fortunes"] = raw["custom_fortunes"]
+            if "llm" in raw:
+                _merge_section(existing, "llm", raw["llm"], drop_secrets=True)
+            if "runtime" in raw:
+                _merge_section(existing, "runtime", raw["runtime"])
 
-        atomic_write_text(
-            cfg_path,
-            yaml.dump(existing, default_flow_style=False, allow_unicode=True),
-            backup=True,
-        )
-        return True
-    except ConfigError:
-        # 配置文件本身是坏的：交给调用方变成可读的 4xx，别吞成 False
-        raise
-    except Exception as exc:
-        logger = logging.getLogger("config")
-        logger.warning("config save failed: %s", exc)
-        return False
+            body = yaml.dump(existing, default_flow_style=False, allow_unicode=True,
+                             sort_keys=False)
+            new_text = _CONFIG_AUTOGEN_HEADER + body
+            # 内容没变就不写：省一次 mtime 抖动（会触发机器人热重载）、
+            # 也避免把 .bak 刷成「和现在一样」而丢掉用户最后一版好配置。
+            try:
+                old_text = Path(cfg_path).read_text(encoding="utf-8")
+            except OSError:
+                old_text = ""
+            if old_text == new_text:
+                return True
+            atomic_write_text(cfg_path, new_text, backup=True)
+            return True
+        except ConfigError:
+            # 配置文件本身是坏的：交给调用方变成可读的 4xx，别吞成 False
+            raise
+        except Exception as exc:
+            logger = logging.getLogger("config")
+            logger.warning("config save failed: %s", exc)
+            return False
 
 
 def _parse_keyword_reply(raw: Any) -> KeywordReplyConfig:

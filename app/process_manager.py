@@ -415,7 +415,8 @@ async def start_bot_in_process(room_id: str) -> bool:
         try:
             credential = await auth.prepare_credential()
             auth.start_refresh_loop(credential)
-            robot = LiveRobot(config=config, credential=credential, auth=auth)
+            robot = LiveRobot(config=config, credential=credential, auth=auth,
+                              config_path=str(config_path))
             holder["robot"] = robot
             await robot.run()
         except asyncio.CancelledError:

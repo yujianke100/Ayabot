@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -89,9 +90,17 @@ def main() -> int:
         started = time.time()
 
         def _run_once() -> tuple[int, str]:
+            # **总闸**：所有自检子进程一律禁止「按真实状态管理房间」。
+            # 有脚本会 `init_app()` 真实部署目录再起 uvicorn，那时
+            # `@app.on_event("startup")` 会拉起 `_auto_start_rooms` / 守护巡检，
+            # 实测把用户的真实机器人（真实凭证、真连 B站）起来跑了几分钟。
+            # 靠「每个脚本记得隔离 base_dir」不可靠 —— 21 个脚本，漏一个就复发。
+            env = dict(os.environ)
+            env["AYABOT_NO_AUTOSTART"] = "1"
             try:
                 cp = subprocess.run(cmd, capture_output=True, text=True,
-                                    encoding="utf-8", errors="replace", timeout=args.timeout)
+                                    encoding="utf-8", errors="replace",
+                                    timeout=args.timeout, env=env)
                 return cp.returncode, (cp.stdout or "") + (cp.stderr or "")
             except subprocess.TimeoutExpired:
                 return 124, f"超时（>{args.timeout}s）"

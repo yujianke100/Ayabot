@@ -86,7 +86,8 @@ async def _run(config_path: str) -> None:
         return
     auth.start_refresh_loop(credential)
 
-    robot = LiveRobot(config=config, credential=credential, auth=auth)
+    robot = LiveRobot(config=config, credential=credential, auth=auth,
+                      config_path=config_path)
     try:
         await robot.run()
     finally:

@@ -34,19 +34,42 @@ def _get(path: str) -> tuple[int, str]:
 
 
 def main() -> int:
+    import shutil
+    import tempfile
+
     import uvicorn
 
     from app.config import load_config
     from app.web import server as srv
 
-    cfg_path = str(ROOT / "rooms" / "1946287911" / "config.yaml")
+    # **绝不 init_app 真实部署目录。**
+    #
+    # 这个脚本以前直接 `srv.init_app(load_config(ROOT/rooms/<真实房>/config.yaml))`，
+    # 于是 `_ROOMS_BASE_DIR` 落在仓库根：`@app.on_event("startup")` 会
+    # `create_task(_auto_start_rooms())`，3 秒后按**真实的** desired_states/心跳
+    # 去 start/stop 用户自己的房间。实测后果：本机 00:56 有一次自检把
+    # `rooms/1946287911` 的真实机器人拉了起来（真实账号、真实库），
+    # 6 分钟后又被别的检查的 taskkill /T 带走 —— 期间还在往用户库里写心跳和日志。
+    #
+    # 现在改成「把真实房间的 config.yaml 复制到临时目录再 init_app」：
+    # 房间配置的形状是真的，但 base_dir 是隔离的，auto-start 只会看到空目录。
+    tmp = Path(tempfile.mkdtemp(prefix="webui_rooms_"))
+    room_id = "1946287911"
+    src_cfg = ROOT / "rooms" / room_id / "config.yaml"
+    room_dir = tmp / "rooms" / room_id
+    (room_dir / "data").mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src_cfg, room_dir / "config.yaml")
+    # 根 config 也放一份（init_app 的相对路径解析要用）
+    shutil.copyfile(src_cfg, tmp / "config.yaml")
+    cfg_path = str(room_dir / "config.yaml")
     config = load_config(cfg_path)
     srv.init_app(config, config_path=cfg_path)
+    if not str(srv._ROOMS_BASE_DIR).startswith(str(tmp)):
+        print(f"FAILED: base_dir 没被隔离 -> {srv._ROOMS_BASE_DIR}")
+        return 1
     srv._SESSIONS[TOKEN] = (time.time() + 600, "tester", "admin", [])
 
-    room_id = "1946287911"
     data_dir = Path(srv._ROOMS_BASE_DIR) / "rooms" / room_id / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
     names = ("auth_status.json", "bot_status.json", "crash_info.json")
     paths = {n: data_dir / n for n in names}
     backups = {p: (p.read_bytes() if p.exists() else None) for p in paths.values()}
@@ -112,6 +135,7 @@ def main() -> int:
                 p.unlink(missing_ok=True)
             else:
                 p.write_bytes(content)
+        shutil.rmtree(tmp, ignore_errors=True)
 
     if failures:
         print("\nFAILED:")

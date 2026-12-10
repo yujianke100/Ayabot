@@ -238,6 +238,11 @@ def main() -> int:
     srv._SESSIONS["tok-adm"] = (time.time() + 3600, "ayabot", "admin", [])
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     srv._init_users()
+    # 这个检查要真的让房间跑起来（验「没开播别误报红条」必须有心跳），
+    # 所以要关掉总闸。前提同样是 base_dir 已隔离，上面那行赋值就是凭据。
+    assert str(srv._ROOMS_BASE_DIR).startswith(str(SCRATCH)), \
+        f"base_dir 没隔离，不许关总闸：{srv._ROOMS_BASE_DIR}"
+    os.environ.pop("AYABOT_NO_AUTOSTART", None)
 
     import uvicorn
 

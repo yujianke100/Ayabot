@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import sys
 import threading
@@ -190,6 +191,12 @@ def scenario_autostart(failures: list[str]) -> None:
     )
 
     srv.init_app(load_config(cfg_path), config_path=cfg_path)
+    # 这个检查**要真的验证自动启动**，所以必须关掉总闸（run_all_checks 会设
+    # AYABOT_NO_AUTOSTART=1）。前提：base_dir 已经隔离到 SCRATCH，
+    # 下面这一行断言就是「我有资格关总闸」的凭据。
+    assert str(srv._ROOMS_BASE_DIR).startswith(str(SCRATCH)), \
+        f"base_dir 没隔离，不许关总闸：{srv._ROOMS_BASE_DIR}"
+    os.environ.pop("AYABOT_NO_AUTOSTART", None)
 
     config = uvicorn.Config(srv.app, host="127.0.0.1", port=19894, log_level="warning",
                             log_config=None)

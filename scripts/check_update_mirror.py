@@ -31,14 +31,33 @@ def _get(path: str) -> tuple[int, dict]:
 
 
 def main() -> int:
+    import shutil
+    import tempfile
+
     import uvicorn
 
     from app.config import load_config
     from app.web import server as srv
 
-    cfg_path = str(ROOT / "rooms" / "1946287911" / "config.yaml")
-    srv.init_app(load_config(cfg_path), config_path=cfg_path)
-    srv._SESSIONS[TOKEN] = (time.time() + 600, "tester", "admin", [])
+    # **绝不用真实部署目录 init_app。** 更新检查跟哪个房间完全无关，但以前这里
+    # `init_app(真实 rooms/<房>/config.yaml)` 会让 `_ROOMS_BASE_DIR` = 仓库根，
+    # uvicorn 一启动就触发 `@app.on_event("startup")` → `_auto_start_rooms()`，
+    # 3 秒后按真实的 desired_states / 心跳去拉起**用户自己的房间机器人**
+    # （真实账号、真连 B站、往真实库写数据）。实测：本机一次全量门禁里就把
+    # rooms/1946287911 的机器人拉起来跑了几分钟，最后被别的检查的 taskkill 带走。
+    tmp = Path(tempfile.mkdtemp(prefix="upd_mirror_"))
+    (tmp / "data").mkdir(parents=True, exist_ok=True)
+    cfg_path = str(tmp / "config.yaml")
+    shutil.copyfile(ROOT / "config.example.yaml", cfg_path)
+    try:
+        srv.init_app(load_config(cfg_path), config_path=cfg_path)
+        if not str(srv._ROOMS_BASE_DIR).startswith(str(tmp)):
+            print(f"FAILED: base_dir 没被隔离 -> {srv._ROOMS_BASE_DIR}")
+            return 1
+        srv._SESSIONS[TOKEN] = (time.time() + 600, "tester", "admin", [])
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
 
     server = uvicorn.Server(uvicorn.Config(srv.app, host="127.0.0.1", port=PORT, log_level="warning"))
     thread = threading.Thread(target=server.run, daemon=True)
@@ -151,6 +170,8 @@ def main() -> int:
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+        shutil.rmtree(tmp, ignore_errors=True)
 
     if failures:
         print("\nFAILED:")

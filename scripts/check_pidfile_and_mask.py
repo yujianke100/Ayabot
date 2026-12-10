@@ -249,9 +249,37 @@ def main() -> int:
 
     CFG = (ROOT / "app" / "config.py").read_text(encoding="utf-8")
     ok("config 里有掩码常量", '_SECRET_MASK = "********"' in CFG)
+    # 断言「web_ui 与 llm 两段都过滤掩码」必须按 **AST 行为**判，不能数字面量：
+    # 这两段现在统一走 `_merge_section(..., drop_secrets=True)`（以前是分别调
+    # `_drop_masked_secrets(raw[...])`），字面量计数会误红成 0。
+    import ast as _ast
+
+    _tree = _ast.parse(CFG)
+    _fn = next(n for n in _ast.walk(_tree)
+               if isinstance(n, _ast.FunctionDef) and n.name == "update_config_from_dict")
+    _guarded: set[str] = set()
+    for _node in _ast.walk(_fn):
+        if not isinstance(_node, _ast.If):
+            continue
+        _test = _node.test
+        # 形如 `if "web_ui" in raw:`
+        if not (isinstance(_test, _ast.Compare)
+                and isinstance(_test.left, _ast.Constant)
+                and isinstance(_test.left.value, str)
+                and len(_test.comparators) == 1
+                and isinstance(_test.comparators[0], _ast.Name)
+                and _test.comparators[0].id == "raw"):
+            continue
+        _key = _test.left.value
+        for _sub in _ast.walk(_node):
+            if isinstance(_sub, _ast.keyword) and _sub.arg == "drop_secrets" \
+                    and isinstance(_sub.value, _ast.Constant) and _sub.value.value is True:
+                _guarded.add(_key)
+            if isinstance(_sub, _ast.Call) and isinstance(_sub.func, _ast.Name) \
+                    and _sub.func.id == "_drop_masked_secrets":
+                _guarded.add(_key)
     ok("web_ui 与 llm 两段都过滤掩码",
-       CFG.count("_drop_masked_secrets(raw[") == 2,
-       CFG.count("_drop_masked_secrets(raw["))
+       {"web_ui", "llm"} <= _guarded, sorted(_guarded))
 
     SRV = (ROOT / "app" / "web" / "server.py").read_text(encoding="utf-8")
     exp = SRV[SRV.index("def _danmaku_export_blocking"):]
