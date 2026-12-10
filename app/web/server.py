@@ -1866,6 +1866,75 @@ async def _serve_with_cookie_slide(request: Request, call_next):
 
 @app.middleware("http")
 async def _auth_middleware(request: Request, call_next):
+    """鉴权总闸。**早返回之后必须把没读的请求体丢掉**，否则客户端拿到的是连接被重置。
+
+    uvicorn 在响应写完后会关连接；此时如果请求体还有一大截没被读（客户端还在发），
+    关闭就会变成 RST。实测（真 uvicorn，200KB body，无会话）：
+
+        无会话 POST /api/rooms  →  12 次里 10 次抛 `ConnectionResetError [WinError 10054]`
+        GET /api/me             →  12 次全部正常 401
+
+    浏览器 fetch 拿到 RST 只会报「网络错误」/「Failed to fetch」——
+    用户看到的是「保存失败」「启动失败」，而不是「请重新登录」，
+    于是根本不知道要重新登录。这也是全量门禁里 `check_all_routes` 偶发
+    FLAKY 的真正原因（它把 code=0 当 5xx 记）。
+
+    修法不动那些 return 点（有 10 多处，漏一个就复发），在**一个地方**兜：
+    响应已经生成但还没发出时，把剩余的请求体读完丢掉。
+    """
+    response = await _auth_gate(request, call_next)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        # 和上面的 413 判定用同一个上限：XML 导入允许 64MB，别把它当成「读不完」。
+        _cap = (_MAX_XML_BYTES if _XML_IMPORT_PATH_RE.match(request.url.path)
+                else _MAX_REQUEST_BYTES)
+        try:
+            _cl = int(request.headers.get("content-length") or 0)
+        except ValueError:
+            _cl = 0
+        # 超过上限的请求**不读**：413 已经发出去了，再等它传完 8MB 只是拖慢拒绝。
+        # 这种情况下客户端拿到什么取决于它自己（浏览器会显示上传失败），
+        # 而不是「点了没反应」——本来就是被拒的请求。
+        if _cl <= _cap:
+            await _drain_request_body(request, limit=_cap)
+    return response
+
+
+#: 丢弃残留请求体的最长等待。**必须有上限**：客户端声称 content-length=900000
+#: 却只发 1000 字节就挂住时（断线、代理截断、恶意慢速上传），无上限的 drain
+#: 会把连接一直挂在中间件里。实测不加超时后这种半截请求会一直等下去。
+_DRAIN_TIMEOUT = 2.0
+
+
+async def _drain_request_body(request: Request, limit: int | None = None) -> bool:
+    """把没被消费的请求体读完丢掉（不累积，只计数）。返回是否读干净。
+
+    `limit` 默认取全局请求体上限 —— 超过上限的请求在中间件里已经被 413 拒了，
+    这时候再读完整 8MB 没有意义（而且客户端本来就在被拒的路径上）。
+    """
+    cap = _MAX_REQUEST_BYTES if limit is None else limit
+
+    async def _drain() -> bool:
+        read = 0
+        async for chunk in request.stream():
+            read += len(chunk)
+            if read > cap:
+                return False
+        return True
+
+    try:
+        return await asyncio.wait_for(_drain(), timeout=_DRAIN_TIMEOUT)
+    except asyncio.TimeoutError:
+        # 客户端没发完就不发了：让它自己超时断开，别把连接挂在中间件里
+        return False
+    except RuntimeError:
+        # `Stream consumed`：下游已经读过（或按块消费过）了，没有残留
+        return True
+    except Exception:  # noqa: BLE001
+        # 客户端已断开 / 读超时：没什么可丢的了
+        return False
+
+
+async def _auth_gate(request: Request, call_next):
     client_ip = request.client.host if request.client else "unknown"
 
     # Allow login page, auth endpoint, image proxy, and static icons without auth

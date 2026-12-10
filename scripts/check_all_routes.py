@@ -203,6 +203,56 @@ def main() -> int:
         if code != 200:
             bad.append(("GET", pth, code, text))
 
+    # ── 带 body 的请求被中间件早返回时，必须给状态码而不是 RST ──────────
+    # 这个脚本以前偶发 FLAKY，报的就是
+    #   ConnectionResetError: [WinError 10054] 远程主机强迫关闭了一个现有的连接
+    # 根因：鉴权中间件在没读完请求体时就返回 401/403，uvicorn 随后关连接 →
+    # 客户端拿到 RST。实测无会话 POST 200KB body：12 次里 10 次是 RST，
+    # 也就是说**用户登录过期后点任何「保存/启动」按钮，浏览器显示的是网络错误**，
+    # 根本看不到「请重新登录」。
+    print("\n中间件早返回 + 带 body：必须给状态码，不许 RST")
+    big = b'{"pad":"' + b"x" * 200_000 + b'"}'
+    rst: list[str] = []
+    codes_seen: dict[int, int] = {}
+    for i in range(8):
+        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/rooms",
+                                     data=big, method="POST")
+        req.add_header("Content-Type", "application/json")
+        # 交替：完全不带会话 / 带一个不存在的会话（两条不同的 401 路径）
+        if i % 2:
+            req.add_header("Cookie", "session=definitely-not-a-real-token")
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                code, text = r.status, r.read(200).decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            try:
+                code, text = exc.code, exc.read(200).decode("utf-8", "replace")
+            except Exception as e2:  # noqa: BLE001
+                code, text = exc.code, f"BODY-{type(e2).__name__}: {e2}"
+        except Exception as exc:  # noqa: BLE001
+            code, text = 0, f"{type(exc).__name__}: {exc}"
+        codes_seen[code] = codes_seen.get(code, 0) + 1
+        if code == 0 or code != 401:
+            rst.append(f"#{i} -> {code} {text[:80]}")
+    print(f"  8 次结果: {codes_seen}")
+    if rst:
+        bad.append(("POST", "/api/rooms（无会话 + 200KB body）", 0, "; ".join(rst[:3])))
+    # 有效会话 + 同一个 body 仍然要能正常走完（别为了丢 body 把正常请求也断了）
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/rooms", data=big, method="POST")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Cookie", f"session={TOKEN}")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            ok_code = r.status
+    except urllib.error.HTTPError as exc:
+        ok_code = exc.code
+    except Exception as exc:  # noqa: BLE001
+        ok_code = 0
+        print(f"  有效会话 POST 异常: {type(exc).__name__}: {exc}")
+    print(f"  有效会话 + 200KB body -> {ok_code}（400 = 参数校验，正常）")
+    if ok_code != 400:
+        bad.append(("POST", "/api/rooms（有效会话）", ok_code, "应当 400"))
+
     server.should_exit = True
     print("-" * 78)
     if bad:
