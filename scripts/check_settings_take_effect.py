@@ -546,6 +546,87 @@ def check_frontend_routes() -> None:
     ok("没有「前端调用但后端不存在」的接口", not missing, missing)
 
 
+def check_no_blocking_config_write() -> None:
+    """保存配置这类接口不许在事件循环里直接做同步配置写。
+
+    实测（探针 `probe_lag.py`，6 个房间，10ms ticker 测事件循环最大停顿）：
+
+        POST /api/general_config（1 根 + 6 房间）
+            修之前：请求 192 ms，**事件循环停顿 195 ms**
+            修之后：请求 147 ms，事件循环停顿 28 ms（≈ 基线噪音）
+        POST /api/rooms/<id>/config（单房间）
+            修之前停顿 27 ms → 修之后 23 ms
+
+    exe 模式下 WebUI 和所有房间机器人共用**一条**事件循环：那 195 ms 里所有房间的
+    弹幕处理、心跳写入、消息发送全部停摆；心跳超时还会让守护进程把房间判成假死并重启。
+    所以「一次写多份配置」的接口必须 `asyncio.to_thread`。
+    """
+    import ast as _ast
+
+    src = SERVER.read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+
+    #: 这些函数会做「读全文 YAML → dump → 写」，一次调用 5~30 ms，乘以房间数就爆表
+    BLOCKING = {"_save_cfg_or_error", "_apply_general_to_rooms",
+                "_apply_config_to_running_bot", "update_config_from_dict"}
+
+    def call_name(node: _ast.AST) -> str:
+        if isinstance(node, _ast.Call):
+            fn = node.func
+            return fn.attr if isinstance(fn, _ast.Attribute) else getattr(fn, "id", "")
+        return ""
+
+    checked = 0
+    for fn_name in ("api_save_general_config", "api_save_room_config",
+                    "api_room_config_import"):
+        fn = next((n for n in _ast.walk(tree)
+                   if isinstance(n, _ast.AsyncFunctionDef) and n.name == fn_name), None)
+        if fn is None:
+            ok(f"找到 {fn_name}", False, "找不到这个接口")
+            continue
+        checked += 1
+        # 判断「阻塞调用到底在不在线程里」不能只比对名字：
+        # `api_save_general_config` 的阻塞调用写在内部函数 `_do_save()` 里，
+        # 而 `_do_save` 本身是 `to_thread(_do_save)` 的参数 —— 那是安全的。
+        # 所以按 **AST 行号区间** 算：把 to_thread 直接引用的函数体区间收集起来，
+        # 落在区间内的阻塞调用算「已隔离」。
+        safe_spans: list[tuple[int, int]] = []
+        for node in _ast.walk(fn):
+            if not (isinstance(node, _ast.Call) and call_name(node) == "to_thread"):
+                continue
+            for arg in node.args:
+                name = call_name(arg) or (arg.id if isinstance(arg, _ast.Name) else "")
+                # to_thread(_do_save) → 找到同名的内部函数，取它的行号区间
+                inner = next((n for n in _ast.walk(fn)
+                              if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                              and n.name == name), None) if name else None
+                if inner is not None and getattr(inner, "end_lineno", None):
+                    safe_spans.append((inner.lineno, inner.end_lineno))
+                elif getattr(arg, "end_lineno", None):
+                    safe_spans.append((arg.lineno, arg.end_lineno))
+
+        def in_thread(node: _ast.AST) -> bool:
+            ln = getattr(node, "lineno", -1)
+            return any(a <= ln <= b for a, b in safe_spans)
+
+        direct: set[str] = set()
+        for node in _ast.walk(fn):
+            if isinstance(node, _ast.Call) and call_name(node) in BLOCKING \
+                    and not in_thread(node):
+                direct.add(call_name(node))
+        ok(f"{fn_name} 把阻塞的配置写丢进 to_thread", not direct,
+           f"直接调用了 {sorted(direct)}（会让所有房间卡住）")
+    ok("至少检查到 3 个写配置的接口", checked == 3, checked)
+
+    # 反向兜底：全局配置保存必须声明「一次会写几个房间」这条注释在
+    gen = next((n for n in _ast.walk(tree)
+                if isinstance(n, _ast.AsyncFunctionDef)
+                and n.name == "api_save_general_config"), None)
+    seg = (_ast.get_source_segment(src, gen) or "") if gen is not None else ""
+    ok("全局配置保存有 to_thread 包裹", "to_thread" in seg,
+       "" if "to_thread" in seg else "又回到事件循环里写了")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="settings_eff_"))
     try:
@@ -558,6 +639,8 @@ def main() -> int:
         check_accounts(tmp / "acct")
         print()
         check_frontend_routes()
+        print()
+        check_no_blocking_config_write()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print()

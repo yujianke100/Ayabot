@@ -2841,18 +2841,28 @@ async def api_save_general_config(request: Request):
     except Exception:
         return JSONResponse({"error": "bad request"}, status_code=400)
 
-    # 先读旧全局值：要靠它判断「房间这个字段是跟随全局还是用户定制过」
-    old_global: dict = {}
-    try:
-        old_global = yaml.safe_load(Path(_CONFIG_YAML_PATH).read_text(encoding="utf-8")) or {}
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("读取旧全局配置失败（按「无旧值」处理）：%s", exc)
+    # **整段丢到线程里**。实测 6 个房间时这条请求在事件循环里停顿 195 ms
+    # （根配置 + 6 个房间各一次「读全文 YAML → merge → dump → 写」）。
+    # exe 模式下 WebUI 和所有房间机器人共用一条循环 —— 这 195 ms 里所有房间的
+    # 弹幕处理、心跳写入、消息发送全部停摆，用户看到的就是「点保存后机器人卡一下」，
+    # 严重时还会把心跳写超时（守护进程判定假死）。
+    def _do_save() -> tuple[JSONResponse | None, list[str], list[dict], list[dict], int]:
+        old_global: dict = {}
+        try:
+            old_global = yaml.safe_load(
+                Path(_CONFIG_YAML_PATH).read_text(encoding="utf-8")) or {}
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("读取旧全局配置失败（按「无旧值」处理）：%s", exc)
+        err = _save_cfg_or_error(body, _CONFIG_YAML_PATH, "全局配置保存")
+        if err is not None:
+            return err, [], [], [], 0
+        applied, failed, skipped = _apply_general_to_rooms(body, old_global)
+        hot = sum(1 for rid in applied if _apply_config_to_running_bot(rid) == "instant")
+        return None, applied, failed, skipped, hot
 
-    err = _save_cfg_or_error(body, _CONFIG_YAML_PATH, "全局配置保存")
+    err, applied, failed, skipped, hot = await asyncio.to_thread(_do_save)
     if err is not None:
         return err
-    applied, failed, skipped = _apply_general_to_rooms(body, old_global)
-    hot = sum(1 for rid in applied if _apply_config_to_running_bot(rid) == "instant")
     return {"ok": True, "applied_rooms": len(applied), "hot_rooms": hot,
             "failed_rooms": failed, "skipped_rooms": skipped}
 
@@ -4522,14 +4532,19 @@ async def api_save_room_config(room_id: str, request: Request):
     # （例如「保存 AI 配置时顺带写房间」，以及「新建房间后套用模板」），
     # 那些调用会把失败当成功 —— 用户看到「已保存」，实际磁盘还是旧配置，
     # 下次重启机器人用的仍是旧的关键词/签文/AI 设置。
-    err = _save_cfg_or_error(body, str(cfg_path), "配置保存")
+    #
+    # 丢到线程里：`update_config_from_dict` 是「读全文 YAML → merge → dump → 写」，
+    # 房间配置带 UID 欢迎模板表时实测在事件循环里停顿 27 ms（exe 模式下所有房间共用
+    # 这条循环）。单次不大，但这是最常被点的按钮之一。
+    err = await asyncio.to_thread(_save_cfg_or_error, body, str(cfg_path), "配置保存")
     if err is not None:
         logger.warning("房间 %s 配置保存失败", room_id)
         return err
     # 让正在跑的 Bot **立刻**用上新配置。
     # 光靠热重载轮询也行（心跳 15 秒一次），但用户点完「保存」再看到机器人还在发
     # 欢迎，会直接判定「改了没用」。同进程模式能马上重载，所以这里直接叫它。
-    hot = _apply_config_to_running_bot(room_id)
+    # 重载要重读一遍 YAML，同样丢线程。
+    hot = await asyncio.to_thread(_apply_config_to_running_bot, room_id)
     return {"ok": True, "hot_applied": hot}
 
 
@@ -4561,7 +4576,7 @@ async def api_room_config_import(room_id: str, request: Request):
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
         return JSONResponse({"error": "room not found"}, status_code=404)
-    err = _save_cfg_or_error(body, str(cfg_path), "配置导入")
+    err = await asyncio.to_thread(_save_cfg_or_error, body, str(cfg_path), "配置导入")
     if err is not None:
         return err
     return {"ok": True}
