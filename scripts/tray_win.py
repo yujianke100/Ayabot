@@ -450,12 +450,15 @@ def _webui_watchdog() -> None:
             if len(restarts) >= 3:
                 if not gave_up:
                     gave_up = True
-                    logger.error("WebUI 连续 %d 次意外停止，已放弃自动重启", len(restarts))
+                    logger.error("WebUI 连续 %d 次意外停止，%d 秒内暂停自动重启",
+                                 len(restarts), 600)
                     threading.Thread(
                         target=_show_message,
                         args=(
-                            "Ayabot 后台已停止",
-                            "WebUI 反复异常停止，已停止自动重启。\n\n"
+                            "Ayabot 后台反复异常停止",
+                            "WebUI 在 10 分钟内连续异常停止多次，已暂停自动重启。\n\n"
+                            "**机器人现在没有在监管**（房间崩了不会自动恢复）。"
+                            "10 分钟后会自动再试一次。\n\n"
                             f"请查看日志：{log_path}\n"
                             "如果反复出现，退出软件重新打开一次；仍不行请把日志发给作者。",
                         ),
@@ -472,6 +475,12 @@ def _webui_watchdog() -> None:
             )
             if not _restart_webui():
                 logger.error("自动重启失败：%s", getattr(_start_webui, "_last_error", ""))
+            else:
+                # 重启成功 → 把「已经提醒过」的标记清掉，
+                # 下次再出现连崩时用户还能收到一次提醒。
+                # 不清 `restarts`：清了就等于「重启成功一次就送 3 次风暴额度」，
+                # 起一下立刻死的那种情况会变成每 20 秒重启一次的循环。
+                gave_up = False
         except Exception as exc:  # noqa: BLE001
             logger.debug("webui watchdog error: %s", exc)
 

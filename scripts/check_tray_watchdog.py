@@ -104,7 +104,17 @@ def main() -> int:
     wd_src = "\n".join(src.splitlines()[wd.lineno - 1: wd.end_lineno]) if wd else ""
     ok("10 分钟窗口内最多 3 次", ">= 3" in wd_src and "600" in wd_src)
     ok("放弃时会写日志/弹窗告知用户",
-       "已放弃自动重启" in wd_src and "_show_message" in wd_src)
+       "_show_message" in wd_src and "暂停自动重启" in wd_src)
+    # 以前这里写的是「已停止自动重启」，而代码其实只是把 600 秒窗口内的重启
+    # 压住 —— 窗口一过就自己接着重启。用户读到「已停止」只会去重装软件。
+    ok("告知文案不许说「已停止自动重启」（代码并没有永久放弃）",
+       "已停止自动重启" not in wd_src and "已放弃自动重启" not in wd_src,
+       "文案与行为不一致会让用户误以为要重装")
+    ok("文案说明了「过一会儿会再试」", "自动再试" in wd_src or "再试一次" in wd_src)
+    ok("文案说明了「这段时间没有监管」这个真实后果", "没有在监管" in wd_src)
+    # 提醒只发一次的标记必须在重启成功后清掉，否则第二次风暴用户完全收不到消息。
+    ok("重启成功后清掉 gave_up（下次风暴还能提醒）",
+       "gave_up = False" in wd_src.split("if not _restart_webui():")[-1])
 
     print()
     if FAILS:
