@@ -235,6 +235,54 @@ def main() -> int:
         ok("UI 有 stats_issue 横幅", "selectedRoom.stats_issue" in srv_src)
         ok("横幅说明「不会补记」", "不会补记" in srv_src)
 
+        # ── [6] 卡片上也要写得出来（不能只有点进详情才看得到）──
+        #
+        # 用户报「关键词能触发查看统计，但是所有统计都是 0」时，房间卡片上写的是
+        # 「运行中」—— 他只会觉得统计功能坏了。gift_issue / stats_issue 都在心跳里
+        # 有确凿证据，必须直接写在卡片上。
+        print("[6] 房间卡片（status_note）也要报出「礼物没记上」")
+        real_status = srv.room_status
+        try:
+            srv.room_status = lambda rid: "running"  # type: ignore[assignment]
+            # 缺 uid（匿名连接/凭证失效）→ gift_issue
+            write_json(room / "data" / "bot_status.json", {
+                "ts": int(time.time()), "phase": "running",
+                "gift_seen": 9, "gift_recorded": 9,
+                "dropped_no_uid": 7, "no_uid_age_seconds": 20,
+                "danmaku_connected": True, "danmaku_task_alive": True,
+            })
+            write_json(room / "data" / "auth_status.json", {
+                "status": "ok", "reason": "", "ts": int(time.time())})
+            r7 = rooms()
+            ok("有 gift_issue", bool(r7.get("gift_issue")), r7.get("gift_issue"))
+            note7 = str(r7.get("status_note") or "")
+            ok("卡片写着「礼物没能记上」", "礼物没能记上" in note7, note7)
+            # 写库失败 → stats_issue
+            write_json(room / "data" / "bot_status.json", {
+                "ts": int(time.time()), "phase": "running",
+                "gift_seen": 9, "gift_recorded": 9,
+                "dropped_no_uid": 0, "no_uid_age_seconds": -1,
+                "dropped_stats": 2, "stats_fail_age_seconds": 5,
+                "danmaku_connected": True, "danmaku_task_alive": True,
+            })
+            r8 = rooms()
+            note8 = str(r8.get("status_note") or "")
+            ok("卡片写着「写统计失败」", "写统计失败" in note8, note8)
+            # 风平浪静时不许挂着这两句话
+            write_json(room / "data" / "bot_status.json", {
+                "ts": int(time.time()), "phase": "running",
+                "gift_seen": 9, "gift_recorded": 9,
+                "dropped_no_uid": 0, "no_uid_age_seconds": -1,
+                "dropped_stats": 0, "stats_fail_age_seconds": -1,
+                "danmaku_connected": True, "danmaku_task_alive": True,
+            })
+            r9 = rooms()
+            note9 = str(r9.get("status_note") or "")
+            ok("正常时这两句话不许出现",
+               "礼物没能记上" not in note9 and "写统计失败" not in note9, note9)
+        finally:
+            srv.room_status = real_status  # type: ignore[assignment]
+
         store.close()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

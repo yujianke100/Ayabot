@@ -4618,6 +4618,14 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
             r["status_note"] = "已停止：上次运行异常退出，详情见该房间日志"
         elif r.get("status") == "running" and r.get("stale_heartbeat"):
             r["status_note"] = f"运行中但已 {r['stale_heartbeat']} 秒没有心跳（可能已经卡死）"
+        # **「统计全是 0」必须在卡片上就能看见**，不能只有点进详情才看到红条。
+        # 用户的原话就是「关键词能触发，但所有统计都是 0」—— 卡片上写着「运行中」，
+        # 他只会觉得统计功能坏了。gift_issue 是「收到了但没记上」，
+        # stats_issue 是「写库失败真的丢了」，两者都在心跳里有确凿证据。
+        elif r.get("status") == "running" and r.get("gift_issue"):
+            r["status_note"] = "运行中（收到的礼物没能记上，详见房间详情）"
+        elif r.get("status") == "running" and r.get("stats_issue"):
+            r["status_note"] = "运行中（写统计失败，可能有礼物没记上）"
         elif r.get("status") == "running" and r.get("config_drift"):
             r["status_note"] = "运行中（配置已改，需要重启）"
         elif r.get("status") == "running" and r.get("heartbeat_write_issue"):
