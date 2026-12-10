@@ -13,8 +13,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from .config import (
@@ -23,6 +25,31 @@ from .config import (
     load_config,
     migrate_legacy_data,
 )
+
+
+def _write_phase_marker(config, phase: str) -> None:
+    """把「启动走到哪一步了」写进房间 data 目录（`bot_phase.json`）。
+
+    父进程用它判断子进程到底起来没有：只靠「进程还活着」会把「配置写错、
+    但还在导入 bilibili_api 的那几秒」当成启动成功 —— 负载高的机器上实测必现
+    （`check_config_errors` 就是这么红的：POST /start 返回 200 已启动，
+    一秒后进程死掉）。
+
+    写失败绝不能影响启动：`except: pass`。
+    """
+    try:
+        import json as _json
+
+        from .config import atomic_write_text  # noqa: PLC0415
+
+        data_dir = Path(config.storage.sqlite_path).parent
+        data_dir.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            data_dir / "bot_phase.json",
+            _json.dumps({"phase": phase, "ts": int(time.time()), "pid": os.getpid()},
+                        ensure_ascii=False))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _setup_logging(level: str) -> None:
@@ -70,6 +97,11 @@ async def _run(config_path: str) -> None:
         logging.getLogger("bili-live-robot").error("%s", exc)
         return
     _setup_logging(config.runtime.log_level)
+    # 「配置读出来了」这个**可验证的阶段标记**必须在这里落盘，紧挨着 load_config。
+    # 父进程（process_manager.start_room）拿它当「启动成功」的判据之一：
+    # 子进程在导入 bilibili_api 那几秒里是活的，光看「进程还活着」会把配置写错
+    # 也报成「已启动」（机器负载高时实测必现），然后一两秒后房间又变回停止。
+    _write_phase_marker(config, "config_ok")
     from .crashlog import install_loop_exception_handler  # noqa: PLC0415
     install_loop_exception_handler()
 

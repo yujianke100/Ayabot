@@ -291,7 +291,19 @@ def structural() -> None:
     srv_src = (ROOT / "app/web/server.py").read_text(encoding="utf-8")
 
     print("[9] 两条启动路径都要有验证窗口")
-    ok("子进程路径仍用 _START_VERIFY_SECONDS", "_START_VERIFY_SECONDS" in pm_src)
+    # 子进程模式的判据是**可验证的阶段标记**，不是「等 1.5 秒还活着」：
+    # 子进程在 import bilibili_api 那几秒里一定活着，配置写错要到 load_config 才炸，
+    # 负载高时 1.5 秒根本进不到 load_config → 「配置写错」被报成「已启动」。
+    # （实测必现：全量门禁里 check_config_errors 就是这样变红的，而它当时
+    #   正在和 PyInstaller 打包抢 CPU。）
+    ok("子进程路径等的是 bot_phase.json 的 config_ok 标记",
+       "_read_phase_marker(phase_file)" in pm_src
+       and '"bot_phase.json"' in pm_src or "bot_phase.json" in pm_src,
+       "要能看到 _read_phase_marker 与 bot_phase.json")
+    ok("子进程路径的上限是 _START_VERIFY_MAX 而不是 1.5 秒",
+       "_START_VERIFY_MAX" in pm_src)
+    ok("启动前先删掉上一轮的标记（不许冒充）",
+       re.search(r"phase_file\.unlink\(missing_ok=True\)", pm_src) is not None)
     ok("同进程路径也用了 _START_VERIFY_SECONDS",
        pm_src.count("_START_VERIFY_SECONDS") >= 2,
        f"出现 {pm_src.count('_START_VERIFY_SECONDS')} 次")
@@ -299,6 +311,18 @@ def structural() -> None:
        re.search(r"if task\.done\(\):\s*\n\s*_inproc_bots\.pop", pm_src) is not None)
     ok("旧注释「返回 True 表示已受理」不许回来",
        "返回 True 表示已受理" not in pm_src)
+
+    # 标记必须**紧跟 load_config** 写，写在别的阶段就等于没解决
+    main_src = (ROOT / "app" / "main.py").read_text(encoding="utf-8")
+    ok("app/main.py 有 _write_phase_marker",
+       "def _write_phase_marker(" in main_src)
+    ok("标记写在 load_config 成功之后、init_app 之前",
+       main_src.index('_write_phase_marker(config, "config_ok")')
+       < main_src.index("init_app(config"),
+       "顺序不对：标记必须早于 init_app")
+    ok("阶段标记写失败不影响启动",
+       re.search(r"def _write_phase_marker.*?except Exception:.*?pass", main_src, re.S)
+       is not None)
 
     print("[10] 刷新循环的清理点")
     ok("AuthManager 有同步版 cancel_refresh_now", "def cancel_refresh_now(self)" in auth_src)
@@ -341,9 +365,89 @@ def structural() -> None:
        is not None)
 
 
+def slow_failure_probe() -> None:
+    """子进程「活着很久之后才因为配置错退出」时，/start 不许报已启动。
+
+    这条**必须有牙齿**：退回到「等 `_START_VERIFY_SECONDS`(1.5s) 还活着就算成功」，
+    它必须变红。普通机器上子进程 1.5 秒内就退出，所以只跑真实的
+    `check_config_errors` 是测不出来的（实测：把 deadline 改回 1.5 秒，那条断言
+    照样绿）。这里用假的 Popen 精确制造「2.2 秒后才死」的形状 ——
+    等价于「机器在跑 PyInstaller 打包 / 杀软正在扫 bilibili_api 那几秒」。
+
+    不 spawn 任何真实进程，也不碰真实 rooms/。
+    """
+    print("[13] 慢失败（活着 2.2 秒后才因配置错退出）不许报已启动")
+    import json
+    import shutil
+    import tempfile
+    import time
+
+    import app.process_manager as pm
+
+    tmp = Path(tempfile.mkdtemp(prefix="slowfail_"))
+    room_id = "1700000001"
+    rdir = tmp / "rooms" / room_id
+    (rdir / "data").mkdir(parents=True)
+    (rdir / "config.yaml").write_text(
+        (ROOT / "config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+
+    class _FakeProc:
+        """模拟「进程还活着，但 2.2 秒后才以 exit=1 退出」。"""
+
+        def __init__(self, *a, **k) -> None:
+            self.pid = 424242
+            self.returncode = None
+            self._die_at = time.time() + 2.2
+
+        def poll(self):
+            if time.time() >= self._die_at:
+                self.returncode = 1
+                return 1
+            return None
+
+        def wait(self, timeout=None):
+            time.sleep(min(timeout or 0.1, 0.1))
+            return self.poll()
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    real_popen = pm.subprocess.Popen
+    real_is_running = pm._is_running
+    real_base = pm._rooms_base_dir
+    try:
+        pm.set_rooms_base_dir(str(tmp))
+        pm._is_running = lambda rid: False  # type: ignore[assignment]
+        pm.subprocess.Popen = _FakeProc  # type: ignore[assignment]
+        started = time.time()
+        got = pm.start_room(room_id)
+        waited = time.time() - started
+    finally:
+        pm.subprocess.Popen = real_popen  # type: ignore[assignment]
+        pm._is_running = real_is_running  # type: ignore[assignment]
+        pm.set_rooms_base_dir(real_base) if real_base else None
+
+    ok("进程 2.2 秒后才死 → start_room 必须返回 False", got is False, f"返回 {got}")
+    ok("等到了进程真的退出（>2 秒），而不是 1.5 秒就下结论",
+       waited >= 2.0, f"耗时 {waited:.2f}s")
+    err_file = rdir / "data" / "bot_error.json"
+    reason = ""
+    if err_file.exists():
+        try:
+            reason = str(json.loads(err_file.read_text(encoding="utf-8")).get("reason", ""))
+        except Exception:  # noqa: BLE001
+            reason = "(解析失败)"
+    ok("失败原因落到了 bot_error.json", "立即退出" in reason or "exit" in reason, reason[:60])
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     asyncio.run(scenario())
     structural()
+    slow_failure_probe()
 
     print()
     if FAILS:

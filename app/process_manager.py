@@ -668,11 +668,25 @@ def start_room(room_id: str) -> bool:
     _procs[room_id] = proc
 
     # **Popen 成功 ≠ 启动成功**。配置写错、依赖缺失、端口冲突这些都会让子进程在
-    # 一两秒内退出，而以前这里立刻 `return True` —— 界面弹「已启动」，
-    # 下一秒房间又变回停止，用户看到的是「启动了但是没起来」，而且拿不到原因。
-    # （第 24 轮在托盘上修过同一类问题：「启动成功」必须是可验证的状态。）
-    # 这里只等到「确认它还活着」就返回，失败则把子进程写下的最后一条错误带回去。
-    deadline = time.time() + _START_VERIFY_SECONDS
+    # 一两秒内退出，而以前这里立刻 `return True` —— 界面弹「已启动」，用户看到的是
+    # 「启动了但是没起来」，而且拿不到原因。（第 24 轮在托盘上修过同一类问题。）
+    #
+    # 但「等 1.5 秒还活着就算成功」也不够：子进程在 `import bilibili_api` 那几秒里
+    # 一直活着，配置写错要到 `load_config()` 才炸 —— 机器负载高的时候（实测：同时
+    # 在跑 PyInstaller 打包）1.5 秒根本进不到 load_config，于是「配置写错」被报成
+    # 「已启动」，一两秒后房间又变回停止。用户看到的就是「点了启动，说起来了，
+    # 刷新一下又是停的」。
+    #
+    # 现在等**可验证的阶段标记**（`data/bot_phase.json` 的 `config_ok`，
+    # 由 `app/main.py` 在 load_config 成功后立刻写）：看到标记就是真的起来了，
+    # 进程先死就是失败。两个都没有就等满 `_START_VERIFY_MAX` 秒 —— 仍然不能证明
+    # 它死了（机器极慢 / 杀软扫描），返回 True 并打一条 warning。
+    phase_file = rooms_dir / "data" / "bot_phase.json"
+    try:
+        phase_file.unlink(missing_ok=True)   # 上一轮的标记不许冒充这一轮
+    except OSError:
+        pass
+    deadline = time.time() + _START_VERIFY_MAX
     while time.time() < deadline:
         if proc.poll() is not None:
             reason = _last_error_from_log(log_path) or f"进程启动后立即退出（exit={proc.returncode}）"
@@ -681,9 +695,15 @@ def start_room(room_id: str) -> bool:
             _write_bot_error_reason(rooms_dir / "data", reason)
             logger.error("room %s 启动后立即退出：%s", room_id, reason)
             return False
+        if _read_phase_marker(phase_file) == "config_ok":
+            logger.info("room %s started, pid=%d（配置已加载）", room_id, proc.pid)
+            return True
         time.sleep(0.1)
-    logger.info("room %s started, pid=%d", room_id, proc.pid)
+    logger.warning(
+        "room %s 启动确认超时（%ss 内进程还活着，但没写出阶段标记）—— 按启动成功处理",
+        room_id, _START_VERIFY_MAX)
     return True
+
 
 
 def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024) -> str:
@@ -1001,10 +1021,27 @@ def sys_executable() -> str:
 # ── 日志清理（行数轮转 + 时间过期删除） ────────────────────
 
 _MAX_LOG_LINES = 5000
-#: `start_room()` 启动后等多久确认子进程真的活着。
-#: 太短会漏掉慢崩溃，太长会让「启动」按钮卡顿；1.5 秒能覆盖
-#: 配置写错 / 依赖缺失 / 端口冲突这类「秒退」情况。
+#: `start_room()` 启动后等多久确认子进程真的起来了。
+#: 太短会漏掉慢崩溃，太长会让「启动」按钮卡顿。
+#: 判据不是「还活着」（子进程在 import bilibili_api 那几秒里一定活着，
+#: 配置写错要到 load_config 才炸），而是 `data/bot_phase.json` 里的 `config_ok`
+#: 标记。看到标记立刻返回；进程先死立刻失败；都没有就等满这个上限。
+_START_VERIFY_MAX = 8.0
+#: 兼容旧名字（同进程模式还在用「等一会儿没退出」这种弱判据）。
 _START_VERIFY_SECONDS = 1.5
+
+
+def _read_phase_marker(path: Path) -> str:
+    """读 `bot_phase.json` 的 phase；文件不存在/半截/坏 JSON 一律返回空串。"""
+    try:
+        if not path.exists():
+            return ""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(data.get("phase") or "") if isinstance(data, dict) else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 #: 单个 bot.log 的字节上限。5000 行正常日志约 1MB；一行的极端情况（整段 traceback）
 #: 靠这个上限兜住，否则行数永远不超、文件无限增长。
 _MAX_LOG_BYTES = 8 * 1024 * 1024
