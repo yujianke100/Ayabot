@@ -30,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 ROOM = "1946287911"
 ROOM2 = "2000000002"
@@ -48,6 +49,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="supzombie_"))
     try:
         srv._ROOMS_BASE_DIR = str(tmp)
+        _pm_iso.set_rooms_base_dir(str(tmp))
         # **必须两处都设**：server 读状态文件用 `_ROOMS_BASE_DIR`，而
         # `process_manager._read_pid` 用 `set_rooms_base_dir()` 那一份。
         # 只设前者会让 `_room_waiting_login` 去真实 rooms/ 里找 bot.pid ——

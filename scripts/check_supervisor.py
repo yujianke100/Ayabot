@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 SCRATCH = Path("C:/Users/shinshi/AppData/Local/hermes/cache/scratch/supervisor_test")
 ROOM = "999999999"
@@ -30,6 +31,7 @@ async def main() -> int:
 
     srv._ROOMS_BASE_DIR = str(SCRATCH)
 
+    _pm_iso.set_rooms_base_dir(str(SCRATCH))
     calls: list[str] = []
     state = {"status": "stopped"}
 

@@ -23,6 +23,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 SCRATCH = Path("C:/Users/shinshi/AppData/Local/hermes/cache/scratch/autostart_check")
 ROOM = "22491717"  # 会被 _pick_live_room() 覆盖成当前正在直播的房间
@@ -123,6 +124,7 @@ def scenario_legacy_migration(failures: list[str]) -> None:
 
     old_base = srv._ROOMS_BASE_DIR
     srv._ROOMS_BASE_DIR = str(SCRATCH)
+    _pm_iso.set_rooms_base_dir(str(SCRATCH))
     try:
         states = srv._load_desired_states()
         print(f"[迁移] running_rooms.json -> desired states: {states}")
@@ -132,8 +134,7 @@ def scenario_legacy_migration(failures: list[str]) -> None:
             failures.append("迁移后没有落盘 desired_states.json")
     finally:
         srv._ROOMS_BASE_DIR = old_base
-
-
+        _pm_iso.set_rooms_base_dir(old_base)
 def scenario_heartbeat_bootstrap(failures: list[str]) -> None:
     """没有任何状态文件时，应能根据心跳 phase=running 推断出该跑的房间。"""
     from app.web import server as srv
@@ -154,6 +155,7 @@ def scenario_heartbeat_bootstrap(failures: list[str]) -> None:
 
     old_base = srv._ROOMS_BASE_DIR
     srv._ROOMS_BASE_DIR = str(SCRATCH)
+    _pm_iso.set_rooms_base_dir(str(SCRATCH))
     try:
         states = srv._load_desired_states()
         print(f"[心跳推断] -> {states}")
@@ -163,6 +165,7 @@ def scenario_heartbeat_bootstrap(failures: list[str]) -> None:
             failures.append("心跳 phase=stopped 的房间被误判成要运行")
     finally:
         srv._ROOMS_BASE_DIR = old_base
+        _pm_iso.set_rooms_base_dir(old_base)
         shutil.rmtree(stopped_room, ignore_errors=True)
 
 

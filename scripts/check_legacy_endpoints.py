@@ -29,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 TOKEN = "legacy-token"
 PORT = 18917
@@ -72,11 +73,13 @@ def main() -> int:
         st.close()
 
         srv._ROOMS_BASE_DIR = str(tmp)
+
+        _pm_iso.set_rooms_base_dir(str(tmp))
         srv._ROOM_DB_PATH_CACHE.clear()
         srv._DB_PATH = str(tmp / "data" / "bot.db")   # 故意不存在
         srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
         srv._API_TOKEN = TOKEN
-        srv._SESSIONS[TOKEN] = (time.time() + 900, "tester", "admin", [])
+        srv._grant_session(TOKEN, "tester", "admin", [])
         srv._rate_limited = lambda ip: False          # type: ignore[assignment]
 
         global_db = Path(srv._DB_PATH)

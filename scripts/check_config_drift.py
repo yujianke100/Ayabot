@@ -30,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 FAILS: list[str] = []
 SCRATCH = Path(os.environ.get("TMPDIR") or ROOT) / "check_config_drift"
@@ -92,7 +93,8 @@ def row(*, running: bool = True) -> dict:
     from app.web import server as S
     S.set_rooms_base_dir(str(SCRATCH))
     S._ROOMS_BASE_DIR = str(SCRATCH)
-    S._SESSIONS["drift"] = (time.time() + 3600, "admin", "admin", [])
+    _pm_iso.set_rooms_base_dir(str(SCRATCH))
+    S._grant_session("drift", "admin", "admin", [])
     real = S.room_status
     S.room_status = lambda _r: ("running" if running else "stopped")
 

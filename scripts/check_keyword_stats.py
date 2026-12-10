@@ -26,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 UID = 75123456
 UNAME = "测试观众甲"
@@ -197,11 +198,13 @@ def main() -> int:
         (room_dir / "config.yaml").write_text(cfg_path_text, encoding="utf-8")
         old_base = getattr(srv, "_ROOMS_BASE_DIR", None)
         srv._ROOMS_BASE_DIR = str(tmp)
+        _pm_iso.set_rooms_base_dir(str(tmp))
         try:
             srv._ROOM_DB_PATH_CACHE.clear()
             ranking = asyncio.run(srv.api_room_ranking(room_id))
         finally:
             srv._ROOMS_BASE_DIR = old_base
+            _pm_iso.set_rooms_base_dir(old_base)
             srv._ROOM_DB_PATH_CACHE.clear()
         rows_r = (ranking or {}).get("ranking") or []
         ok("排行里有这个用户", any(int(r["uid"]) == UID for r in rows_r), rows_r[:1])

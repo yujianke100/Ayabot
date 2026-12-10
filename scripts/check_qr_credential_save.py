@@ -48,6 +48,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 18971
 UID = "3706957229722452"
@@ -116,8 +117,10 @@ def main() -> int:
     from app.web import server as srv
 
     srv._ROOMS_BASE_DIR = str(tmp)
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
-    srv._SESSIONS["qr"] = (time.time() + 3600, "t", "admin", [])
+    srv._grant_session("qr", "t", "admin", [])
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
 
     ucfg = uvicorn.Config(srv.app, host="127.0.0.1", port=PORT, log_level="critical")

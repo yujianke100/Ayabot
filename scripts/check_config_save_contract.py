@@ -34,6 +34,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 19890
 ROOM = "1900001000"
@@ -80,12 +81,14 @@ def main() -> int:
         yaml.safe_dump(example, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     srv._ROOMS_BASE_DIR = str(tmp)
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
     srv.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     srv._login_limited = lambda ip, username="": False  # type: ignore[assignment]
-    srv._SESSIONS[TOK] = (time.time() + 900, "root", "admin", [])
+    srv._grant_session(TOK, "root", "admin", [])
 
     real_update = appcfg.update_config_from_dict
 
@@ -148,9 +151,34 @@ def main() -> int:
         # `_save_cfg_or_error(body, path, what)` 一个函数里（`f"{what}失败…"`），
         # 行为没变（仍然是 500 + 可读原因 + 422 for ConfigError），
         # 但原来那条 grep 三个字面量的断言就永远红了。
+        # 用 AST 数**使用点**，不数字面量：第 78 轮把阻塞写盘挪进
+        # `asyncio.to_thread(_save_cfg_or_error, ...)`，调用形式从
+        # `_save_cfg_or_error(...)` 变成了「函数对象作参数」，字符串计数当场从 4 掉到 2。
+        # 行为没变（仍然三个接口、仍然统一出口），只是写法变了。
+        import ast as _ast
+        _tree = _ast.parse(SRC)
+        _uses: list[tuple[str, int]] = []
+        for _fn in _ast.walk(_tree):
+            if not isinstance(_fn, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                continue
+            for _n in _ast.walk(_fn):
+                if not isinstance(_n, _ast.Call):
+                    continue
+                _fname = (_n.func.id if isinstance(_n.func, _ast.Name)
+                          else _n.func.attr if isinstance(_n.func, _ast.Attribute) else "")
+                _hit = (_fname == "_save_cfg_or_error"
+                        or (_fname == "to_thread" and _n.args
+                            and isinstance(_n.args[0], _ast.Name)
+                            and _n.args[0].id == "_save_cfg_or_error"))
+                if _hit:
+                    _uses.append((_fn.name, _n.lineno))
+        _names = sorted({a for a, _ in _uses})
         ok("三个写接口都走统一的 _save_cfg_or_error",
-           SRC.count("_save_cfg_or_error(") == 4,        # 3 个调用 + 1 个定义
-           SRC.count("_save_cfg_or_error("))
+           # `api_save_general_config` 的写盘在内部 `_do_save()` 里（那是
+           # `to_thread(_do_save)` 的参数，已经隔离），所以接受这两个名字之一。
+           {"api_save_room_config", "api_room_config_import"} <= set(_names)
+           and ({"api_save_general_config", "_do_save"} & set(_names)),
+           _names or "一个都没找到")
         i = SRC.index("def _save_cfg_or_error(")
         tail = SRC[i:]
         stops = [k for k in (tail.find(chr(10) + "def ", 10),

@@ -47,6 +47,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 18961
 ROOM = "1946287911"
@@ -132,11 +133,12 @@ def main() -> int:
 
     pm.set_rooms_base_dir(str(tmp))
     srv._ROOMS_BASE_DIR = str(tmp)
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._DB_PATH = str(tmp / "data" / "bot.db")
     srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
     srv._API_TOKEN = TOKEN
-    srv._SESSIONS["rcs"] = (time.time() + 3600, "t", "admin", [])
+    srv._grant_session("rcs", "t", "admin", [])
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
 
     records: list[logging.LogRecord] = []

@@ -28,6 +28,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 SCRATCH = Path("C:/Users/shinshi/AppData/Local/hermes/cache/scratch/offline_alarm")
 PORT = 18103
@@ -232,10 +233,12 @@ def main() -> int:
     from app.web import server as srv
 
     srv._ROOMS_BASE_DIR = str(SCRATCH)
+
+    _pm_iso.set_rooms_base_dir(str(SCRATCH))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._CONFIG_YAML_PATH = str(cfg_path)
     srv._DB_PATH = str(SCRATCH / "rooms" / ROOM / "data" / "bot.db")
-    srv._SESSIONS["tok-adm"] = (time.time() + 3600, "ayabot", "admin", [])
+    srv._grant_session("tok-adm", "ayabot", "admin", [])
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     srv._init_users()
     # 这个检查要真的让房间跑起来（验「没开播别误报红条」必须有心跳），

@@ -62,6 +62,78 @@ def judge(rc: int, flaky: bool, out: str) -> str:
     return "PASS"
 
 
+def _real_state_paths() -> list[Path]:
+    """真实部署里**绝对不能被自检碰到**的文件。
+
+    自检脚本会 `init_app()` 起真 uvicorn、会造登录会话、会写 room_states。
+    这些都必须落在临时目录。实测踩过两次：一次把用户真实机器人拉起来连了 B站几分钟，
+    一次是 `_grant_session()` 会把账号写进 users.json —— 只要哪个脚本忘了隔离
+    `_ROOMS_BASE_DIR`，用户的账号表就被塞进测试账号。
+    """
+    out = [ROOT / "config.yaml"]
+    out += sorted((ROOT / "data").glob("*.json"))
+    out += sorted((ROOT / "rooms").glob("*/config.yaml"))
+    out += sorted((ROOT / "rooms").glob("*/data/bot.db"))
+    return [p for p in out if p.exists()]
+
+
+#: 有 Bot 在跑时它会自己改的文件（心跳/日志/pid/库的 WAL）。
+#: 只有当门禁开始时就**已有** Bot 在跑时才忽略它们，否则照样算污染 ——
+#: 「自检把真机器人拉起来」最直接的证据就是这些文件在动。
+_VOLATILE_WHEN_BOT_RUNS = (
+    "bot.log", "bot.pid", "data/bot_status.json", "data/auth_status.json",
+    "data/bot_error.json", "data/bot.db-wal", "data/bot.db-shm",
+)
+
+
+def _running_bot_pids() -> set[int]:
+    """当前正在跑的 `python -m app.main --room ...` 进程 PID。
+
+    比「文件变了没有」更精确：能直接证明**某个脚本 spawn 了一个真实机器人**。
+    文件指纹会被用户自己正在跑的 Bot 污染，进程集合不会。
+    """
+    import subprocess
+    if os.name != "nt":
+        return set()
+    try:
+        cp = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+             "Where-Object {$_.CommandLine -like '*app.main*'}).ProcessId"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60)
+        return {int(x) for x in (cp.stdout or "").split() if x.strip().isdigit()}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _snapshot_real_state() -> dict[str, str]:
+    """记录真实部署文件的指纹：小文件用 sha256，大库用 (size, mtime_ns)。"""
+    import hashlib
+    snap: dict[str, str] = {}
+    for p in _real_state_paths():
+        try:
+            st = p.stat()
+            if st.st_size <= 2_000_000:
+                snap[str(p)] = hashlib.sha256(p.read_bytes()).hexdigest()
+            else:
+                snap[str(p)] = f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError as exc:                      # 正在被写 / 权限问题
+            snap[str(p)] = f"ERR:{exc}"
+    return snap
+
+
+def _kill_pid(pid: int) -> None:
+    """收掉一个被自检意外拉起来的 Bot 进程树（Windows）。"""
+    import subprocess
+    try:
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        f"Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue"],
+                       capture_output=True, timeout=30)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(add_help=True)
     ap.add_argument("filters", nargs="*", help="只跑名字包含这些关键词的脚本")
@@ -81,6 +153,12 @@ def main() -> int:
         return 1
 
     results: list[tuple[str, str, float, str]] = []
+    real_before = _snapshot_real_state()
+    bots_at_start = _running_bot_pids()
+    print(f"真实部署指纹：{len(real_before)} 个文件")
+    if bots_at_start:
+        print(f"  ⚠️ 检测到已有机器人在运行（pid={sorted(bots_at_start)}）—— "
+              f"心跳/日志类文件的变动不算污染；若这不是你自己开的，请先关掉它再跑门禁")
     print(f"共 {len(scripts)} 个检查脚本" + (f"，exe={Path(exe).name}" if exe else ""))
     print("-" * 64)
     for p in scripts:
@@ -97,6 +175,11 @@ def main() -> int:
             # 靠「每个脚本记得隔离 base_dir」不可靠 —— 21 个脚本，漏一个就复发。
             env = dict(os.environ)
             env["AYABOT_NO_AUTOSTART"] = "1"
+            # **第二道总闸**：不许对仓库里的真实 rooms/ 起 Bot（子进程或同进程都拦）。
+            # NO_AUTOSTART 只挡自动启动；只要哪个脚本没隔离 rooms 根，任何一条
+            # `/api/rooms/<真实房号>/start` 都会真的 spawn `python -m app.main`，
+            # 用用户的真实 B站 凭证连真实直播间。实测在用户机器上攒出过 6 个孤儿进程。
+            env["AYABOT_TEST_GUARD"] = "1"
             try:
                 cp = subprocess.run(cmd, capture_output=True, text=True,
                                     encoding="utf-8", errors="replace",
@@ -105,7 +188,40 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 return 124, f"超时（>{args.timeout}s）"
 
+        before_one = _snapshot_real_state()
+        pids_before_one = _running_bot_pids()
         rc, out = _run_once()
+        pids_after_one = _running_bot_pids()
+
+        # **逐脚本**对账：只在整轮末尾查的话，只能告诉你「这 116 个里面有一个动了
+        # 用户的真实文件」，查起来要一个个二分。这里直接在跑完每个脚本的瞬间比一次，
+        # 报错行里带脚本名。
+        problems: list[str] = []
+
+        # ① 脚本有没有 spawn 出真实机器人（最严重：会用用户的真实 B站 凭证连直播间）
+        spawned = sorted(pids_after_one - pids_before_one)
+        if spawned:
+            problems.append(f"spawn 了真实机器人进程 pid={spawned}")
+            for pid in spawned:                      # 立刻收掉，别留着连 B站
+                _kill_pid(pid)
+
+        # ② 有没有改到用户的真实文件
+        after_one = _snapshot_real_state()
+        touched = [k for k in before_one if before_one.get(k) != after_one.get(k)]
+        touched += [k for k in after_one if k not in before_one]
+        if bots_at_start:
+            # 门禁开始时用户自己就有 Bot 在跑：心跳/日志本来就在动，不算污染。
+            touched = [k for k in touched
+                       if not any(k.endswith(v) for v in _VOLATILE_WHEN_BOT_RUNS)]
+        if touched:
+            rel = ", ".join(sorted(Path(k).relative_to(ROOT).as_posix() for k in touched)[:6])
+            problems.append(f"改动了真实部署文件 {rel}")
+
+        if problems:
+            out = (f"{out}\n\n** 这个脚本越界了：" + "；".join(problems) +
+                   "\n** 自检必须只动临时目录（检查 srv._ROOMS_BASE_DIR 和 "
+                   "pm.set_rooms_base_dir 是否都在 mkdtemp 里）")
+            rc = 1
         # 失败**重试一次**：这些检查大多会起一个真实的 uvicorn，批量跑时偶发
         # 「连接被重置 / 端口还没释放」而单跑必过（实测 check_room_acl 就是这样）。
         # 真实回归是确定性的，重试仍会失败；靠这条把噪声和回归分开，
@@ -120,6 +236,18 @@ def main() -> int:
         verdict = judge(rc, flaky, out)
         results.append((p.stem, verdict, elapsed, out))
         print(f"  {verdict:4s}  {p.stem:32s} {elapsed:6.1f}s")
+
+    # ── 真实部署污染哨兵 ──────────────────────────────────────────────
+    # 全部脚本跑完后对账。自检可以在临时目录里为所欲为，但真实 config.yaml、
+    # data/*.json（users / room_states / desired_states）、每个房间的 config.yaml
+    # 和 bot.db 必须一个字节都没变。变了就是「自检把用户的机器人动了」。
+    real_after = _snapshot_real_state()
+    polluted = [k for k in real_before if real_before.get(k) != real_after.get(k)]
+    polluted += [k for k in real_after if k not in real_before]
+    if polluted:
+        results.append(("真实部署被自检改动", "FAIL", 0.0,
+                        "以下文件在门禁运行期间被改动（自检必须只动临时目录）：\n"
+                        + "\n".join(f"  - {Path(k).relative_to(ROOT)}" for k in polluted[:20])))
 
     fails = [r for r in results if r[1] == "FAIL"]
     skips = [r for r in results if r[1] == "SKIP"]

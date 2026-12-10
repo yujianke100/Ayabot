@@ -28,6 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 ROOM = "1946287911"
 PORT = 18866
@@ -61,10 +62,12 @@ def main() -> int:
         bad_db.write_bytes(b"this is definitely not a sqlite database" * 40)
 
         srv._ROOMS_BASE_DIR = str(tmp)
+
+        _pm_iso.set_rooms_base_dir(str(tmp))
         srv._ROOM_DB_PATH_CACHE.clear()
         srv._DB_PATH = str(tmp / "data" / "bot.db")
         srv._API_TOKEN = TOKEN
-        srv._SESSIONS[TOKEN] = (time.time() + 900, "tester", "admin", [])
+        srv._grant_session(TOKEN, "tester", "admin", [])
         srv._rate_limited = lambda ip: False  # type: ignore[assignment]
 
         cfg = uvicorn.Config(srv.app, host="127.0.0.1", port=PORT, log_level="error")

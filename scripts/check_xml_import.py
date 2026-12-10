@@ -29,6 +29,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 19893
 TOKEN = "test-session-token"
@@ -228,8 +229,10 @@ def main() -> int:
     (room_dir / "config.yaml").write_text(yaml_src, encoding="utf-8")
 
     srv._ROOMS_BASE_DIR = str(tmp)
-    srv._SESSIONS[TOKEN] = (time.time() + 900, "tester", "admin", [])
-    srv._SESSIONS["user-token"] = (time.time() + 900, "normal", "user", [])
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
+    srv._grant_session(TOKEN, "tester", "admin", [])
+    srv._grant_session("user-token", "normal", "user", [])
     # 固定价格表，避免用例依赖网络
     srv._GIFT_PRICE_CACHE = {"辣条": (100, "silver"), "小花花": (100, "gold"),
                              "小心心": (0, "silver")}

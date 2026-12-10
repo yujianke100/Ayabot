@@ -252,7 +252,7 @@ def main() -> int:
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._rate_limited = lambda ip: False
     srv._login_limited = lambda ip, username="": False
-    srv._SESSIONS[TOK] = (_time.time() + 900, "root", "admin", [])
+    srv._grant_session(TOK, "root", "admin", [])
 
     server = uvicorn.Server(uvicorn.Config(srv.app, host="127.0.0.1", port=PORT,
                                           log_level="critical"))

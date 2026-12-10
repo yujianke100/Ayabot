@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 UID = 777
 
@@ -83,12 +84,14 @@ def main() -> int:
 
         print("[4] delete_old 真的先备份再删")
         srv._ROOMS_BASE_DIR = str(tmp.parent)
+        _pm_iso.set_rooms_base_dir(str(tmp.parent))
         rooms = tmp.parent / "rooms" / "1946287911"
         (rooms / "data").mkdir(parents=True, exist_ok=True)
         shutil.copy(db, rooms / "data" / "bot.db")
         (rooms / "config.yaml").write_text(
             (ROOT / "config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8")
         srv._ROOMS_BASE_DIR = str(tmp.parent)
+        _pm_iso.set_rooms_base_dir(str(tmp.parent))
         srv._ROOM_DB_PATH_CACHE.clear()
 
         cutoff = time.strftime("%Y-%m-%d", time.localtime(now - 10 * 86400))

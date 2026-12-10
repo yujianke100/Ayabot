@@ -32,6 +32,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 19893
 ROOM_A = "1900000555"
@@ -81,6 +82,8 @@ def main() -> int:
         encoding="utf-8")
 
     srv._ROOMS_BASE_DIR = str(tmp)
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     _real_login_limited = srv._login_limited   # 第 5 段要恢复真实实现

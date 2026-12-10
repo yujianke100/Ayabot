@@ -60,7 +60,7 @@ def scenario(name: str, layout: str) -> bool:
         (tmp / "data").mkdir(exist_ok=True)
 
         srv.init_app(load_config(str(cfg_path)), config_path=str(cfg_path))
-        srv._SESSIONS[TOKEN] = (time.time() + 600, "tester", "admin", [])
+        srv._grant_session(TOKEN, "tester", "admin", [])
 
         patched = None
         if layout == "bare":

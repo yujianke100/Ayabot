@@ -27,6 +27,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 SCRATCH = Path("C:/Users/shinshi/AppData/Local/hermes/cache/scratch/dm_dates")
 ROOM = "1946287911"
@@ -97,6 +98,8 @@ def main() -> int:
     tzutil.set_config_timezone("Asia/Shanghai")
 
     srv._ROOMS_BASE_DIR = str(SCRATCH)
+
+    _pm_iso.set_rooms_base_dir(str(SCRATCH))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._CONFIG_YAML_PATH = str(cfg_path)
     srv._DB_PATH = str(SCRATCH / "rooms" / ROOM / "data" / "bot.db")

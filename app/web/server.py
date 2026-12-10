@@ -613,6 +613,12 @@ def _save_users(users: dict) -> None:
     # 原子写：这个文件被截断 = 所有账号丢失，而 _init_users 会把默认
     # ayabot/123456 管理员写回去（等于静默降级成弱口令）。
     atomic_write_text(p, json.dumps(clean, ensure_ascii=False, indent=2), backup=True)
+    # 立刻让实时权限缓存失效：`_live_users()` 靠 mtime+size 判失效，而 Windows 上
+    # 同一毫秒内两次写入的 mtime 可能相同；我们自己写的路径就直接清掉，不用赌精度。
+    try:
+        _USERS_LIVE_CACHE.update({"mtime": -1.0, "size": -1})
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _init_users() -> None:
@@ -692,12 +698,117 @@ def _touch_session(token: str) -> bool:
     return True
 
 
+#: users.json 的实时缓存（mtime + size 双判据）。
+#: ACL 每个请求都要知道「你现在是什么角色、能看哪些房间」，但真读盘太贵。
+#: 命中缓存时只做一次 `stat()`（十几微秒），文件一变就重新读。
+_USERS_LIVE_CACHE: dict[str, Any] = {"mtime": -1.0, "size": -1, "data": {}}
+
+#: 上次因「users.json 读不到」而告警的时间（避免每请求刷日志）。
+_USERS_BLIND_WARNED_AT = 0.0
+
+
+def _live_users() -> dict | None:
+    """读 users.json（按 mtime+size 缓存）。权限判定必须走这个，不能信 session 快照。
+
+    返回 `None` 表示「**现在读不到**」（文件正被替换、权限问题、内容损坏），
+    和「读到了、里面就是没有这个账号」是两件完全不同的事：
+
+      - 读到了但没有该账号 → 账号被删/改名，会话必须立刻作废；
+      - 读不到 → 不能把所有人踢下线。一次瞬时读失败（`os.replace` 的窗口期、
+        杀毒软件锁文件）会让**全部**已登录设备跳回登录页，而用户重新登录
+        同样要读这个文件 —— 等于把可恢复的抖动放大成全员锁死。
+        这时沿用 session 里的快照（下一个请求若是真的删了账号，照样会命中）。
+    """
+    p = Path(_ROOMS_BASE_DIR).resolve() / _AUTH_CONFIG_PATH
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    if _USERS_LIVE_CACHE["mtime"] == st.st_mtime and _USERS_LIVE_CACHE["size"] == st.st_size:
+        data = _USERS_LIVE_CACHE["data"]
+        return data if isinstance(data, dict) else None
+    data = _load_users()
+    if _USERS_CORRUPT:
+        return None
+    _USERS_LIVE_CACHE.update({"mtime": st.st_mtime, "size": st.st_size, "data": data})
+    return data
+
+
+def _grant_session(token: str, username: str, role: str = "user",
+                   allowed_rooms: list | None = None, *,
+                   ensure_user: bool = True, ttl: float | None = None) -> None:
+    """建一个登录会话；`ensure_user=True` 时顺带把账号写进 users.json。
+
+    **为什么必须走这个入口**：权限（role / allowed_rooms）现在是**实时**从
+    users.json 读的 —— 不能信 session 里的快照，否则管理员撤销授权后，
+    对方只要一直有请求在跑（每次活跃都会续期）就永远保有权限。实测修之前：
+    撤销房间授权后旧会话仍能读该房间（200）、admin 降级成 user 后仍能读明文密钥（200）。
+
+    副作用是「只写 `_SESSIONS` 不建账号」的会话会被当成「账号已删除」而立刻作废。
+    自检脚本和第三方集成需要造会话，就统一走这里。
+
+    注意：账号**已存在**时不覆盖它的 role/allowed_rooms —— users.json 是唯一
+    事实来源，调用方想造「被降级」的场景应该直接改 users.json。
+
+    `ttl` 覆写到几点过期（秒，可为负）。**只给自检用** —— 用来造「已过期」或
+    「还剩 5 分钟」的会话；生产代码一律用默认的 `_SESSION_TIMEOUT`。
+    """
+    username = str(username)
+    if ensure_user:
+        users = _load_users()
+        if username not in users:
+            users[username] = {
+                # 随机密码：这个账号只是「让会话有归属」，不是给人登录用的
+                "password_hash": _hash_password(secrets.token_hex(16)),
+                "role": role,
+                "allowed_rooms": list(allowed_rooms or []),
+            }
+            _save_users(users)
+    expiry = time.time() + (_SESSION_TIMEOUT if ttl is None else float(ttl))
+    _SESSIONS[token] = (expiry, username, str(role), list(allowed_rooms or []))
+
+
 def _user_role(token: str) -> tuple[str, str, list]:
-    """返回 (username, role, allowed_rooms) 或 (\"\", \"\", [])"""
+    """返回 (username, role, allowed_rooms) 或 ("", "", [])。
+
+    **role / allowed_rooms 必须实时从 users.json 读，不能信 session 里的快照。**
+    session 里存的是登录那一刻的 `(expiry, username, role, allowed_rooms)`，而
+    `_touch_session` 会在每次活跃请求续期 —— 只要用户一直在用，会话永不自然过期，
+    于是管理员改的权限**永远不生效**。实测（真 uvicorn）：
+
+        撤销主播的房间授权 → 旧会话仍能读该房间的排行/导出、甚至改配置（200）
+        把管理员降级成 user → 旧会话仍能读 `/api/general_config` 的明文密钥（200）
+        直接删掉账号         → 旧会话仍然有效（`/api/me` 200）
+
+    现在 session 只负责「你是谁」（username），「你能做什么」每次实时查表。
+    `_live_users()` 按 mtime+size 缓存，只是在文件变化时才真读盘。
+    """
     sess = _SESSIONS.get(token)
-    if sess and sess[0] > time.time():
-        return (sess[1], sess[2], sess[3])
-    return ("", "", [])
+    if not sess or sess[0] <= time.time():
+        return ("", "", [])
+    username = sess[1]
+    users = _live_users()
+    if users is None:
+        # 读不到 users.json：沿用登录时的快照，避免一次瞬时读失败把所有人踢下线。
+        # 只在第一次（或隔了足够久）告警一次，别每个请求刷一行。
+        global _USERS_BLIND_WARNED_AT
+        now = time.time()
+        if now - _USERS_BLIND_WARNED_AT > 300:
+            _USERS_BLIND_WARNED_AT = now
+            logger.warning(
+                "users.json 暂时读不到，权限判定沿用会话快照（可用性优先）；"
+                "若持续出现请检查该文件是否损坏或被其它程序占用")
+        rooms_snap = sess[3] if isinstance(sess[3], list) else []
+        return (username, str(sess[2] or "user"), rooms_snap)
+    info = users.get(username)
+    if not isinstance(info, dict):
+        # 账号被删除/改名 → 这个会话必须立刻作废，而不是等它自然过期
+        _SESSIONS.pop(token, None)
+        _SESSION_COOKIE_AT.pop(token, None)
+        logger.info("会话作废：账号 %r 已不存在（token 尾号 %s）", username, token[-6:])
+        return ("", "", [])
+    rooms = info.get("allowed_rooms", info.get("rooms", []))
+    return (username, str(info.get("role", "user")), rooms if isinstance(rooms, list) else [])
 
 
 def _drop_other_sessions(username: str, keep: str = "") -> int:
@@ -946,6 +1057,11 @@ _GIFT_CACHE_RETRY_AT = 0.0          # 构建失败后的重试时间点（0 = �
 _GIFT_CACHE_RETRY_SECONDS = 300     # 失败后 5 分钟再试，别让每个请求都等 8 秒超时
 _GIFT_PRICE_PATH = "data/gift_prices.json"           # 相对 _ROOMS_BASE_DIR，缓存一份供离线导入用
 
+#: 源码仓库根目录（`app/web/server.py` → 上两级）。自检模式下用来判定
+#: 「这个写操作会不会落到用户真实的部署目录里」。冻结 exe 里指向 _MEIPASS，
+#: 与 `%LOCALAPPDATA%\Ayabot` 不同，所以永远不触发该判定（exe 本来也不跑自检）。
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 
 def _gift_price_file() -> Path:
     return Path(_ROOMS_BASE_DIR).resolve() / _GIFT_PRICE_PATH
@@ -972,6 +1088,19 @@ def _load_gift_prices_from_disk() -> dict[str, tuple[int, str]]:
 def _save_gift_prices_to_disk(prices: dict[str, tuple[int, str]]) -> None:
     try:
         p = _gift_price_file()
+        # 自检模式下不许往仓库里写（与 `process_manager._test_guard_blocks_spawn`
+        # 同一条纪律）。这个文件是**缓存**，丢了会重建；但它是自检污染真实部署的
+        # 真实案例：脚本调 `/api/user_gifts` 会走 `_ensure_gift_cache()`，那一刻
+        # `_ROOMS_BASE_DIR` 若还指着仓库根，就把用户的 data/gift_prices.json 改掉了。
+        if os.environ.get("AYABOT_TEST_GUARD") == "1":
+            try:
+                if p.resolve().parent.parent == _REPO_ROOT:
+                    logger.warning(
+                        "自检模式：拒绝把礼物价格缓存写进仓库（%s）。"
+                        "请把 _ROOMS_BASE_DIR 指到临时目录。", p)
+                    return
+            except OSError:
+                pass
         p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(p, json.dumps(
             {"updated_at": int(time.time()),

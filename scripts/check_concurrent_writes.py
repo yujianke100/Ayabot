@@ -24,6 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 
 def make_xml(room: int, start_ts: int, n: int, uid_base: int, name_prefix: str) -> bytes:
@@ -74,11 +75,13 @@ def main() -> int:
         (room / "config.yaml").write_text(example, encoding="utf-8")
 
         srv._ROOMS_BASE_DIR = str(tmp)
+
+        _pm_iso.set_rooms_base_dir(str(tmp))
         srv._ROOM_DB_PATH_CACHE.clear()
         srv._DB_PATH = str(tmp / "data" / "bot.db")
         srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
         srv._API_TOKEN = "t"
-        srv._SESSIONS["t"] = (time.time() + 3600, "t", "admin", [])
+        srv._grant_session("t", "t", "admin", [])
         srv._rate_limited = lambda ip: False  # type: ignore[assignment]
         srv._GIFT_CACHE_BUILT = True
         srv._GIFT_PRICE_CACHE = {"辣条": (100, "silver")}

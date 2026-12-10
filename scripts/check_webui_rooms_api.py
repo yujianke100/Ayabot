@@ -67,7 +67,7 @@ def main() -> int:
     if not str(srv._ROOMS_BASE_DIR).startswith(str(tmp)):
         print(f"FAILED: base_dir 没被隔离 -> {srv._ROOMS_BASE_DIR}")
         return 1
-    srv._SESSIONS[TOKEN] = (time.time() + 600, "tester", "admin", [])
+    srv._grant_session(TOKEN, "tester", "admin", [])
 
     data_dir = Path(srv._ROOMS_BASE_DIR) / "rooms" / room_id / "data"
     names = ("auth_status.json", "bot_status.json", "crash_info.json")

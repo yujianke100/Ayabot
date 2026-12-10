@@ -43,6 +43,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 ROOM = "1888888"
 UID = 777001
@@ -85,6 +86,7 @@ def main() -> int:
 
     from app.web import server as srv
     srv._ROOMS_BASE_DIR = str(tmp)
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     db_path = room_dir / "data" / "bot.db"
     srv._DB_PATH = str(db_path)

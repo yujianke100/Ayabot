@@ -26,6 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 18997
 ROOM = "1946287911"
@@ -52,11 +53,13 @@ def main() -> int:
         (tmp / "rooms" / ROOM / "config.yaml").write_text(example, encoding="utf-8")
 
         srv._ROOMS_BASE_DIR = str(tmp)
+
+        _pm_iso.set_rooms_base_dir(str(tmp))
         srv._ROOM_DB_PATH_CACHE.clear()
         srv._DB_PATH = str(tmp / "data" / "bot.db")
         srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
         srv._API_TOKEN = TOKEN
-        srv._SESSIONS[TOKEN] = (time.time() + 3600, "probe", "admin", [])
+        srv._grant_session(TOKEN, "probe", "admin", [])
         srv._SESSION_COOKIE_AT.clear()
         srv._rate_limited = lambda ip: False  # type: ignore[assignment]
 
@@ -83,7 +86,9 @@ def main() -> int:
         ok("HTTP 200", code == 200, code)
 
         print("[2] 服务端滑动过期")
-        srv._SESSIONS[TOKEN] = (time.time() + 300, "probe", "admin", [])
+        # 造「只剩 5 分钟」的会话：滑动过期有意节流（过半才续），
+        # 用满额 3600 起步的话剩余时间一直过半不了，续期根本不会触发。
+        srv._grant_session(TOKEN, "probe", "admin", [], ttl=300)
         exp0 = srv._SESSIONS[TOKEN][0]
         call()
         exp1 = srv._SESSIONS[TOKEN][0]
@@ -107,7 +112,7 @@ def main() -> int:
         ok("第二次不再重发（避免每个请求都刷 Cookie）", not cookies2, cookies2[:1])
 
         print("[5] 真过期仍然要 401（滑动不等于永不过期）")
-        srv._SESSIONS[TOKEN] = (time.time() - 1, "probe", "admin", [])
+        srv._grant_session(TOKEN, "probe", "admin", [], ttl=-1)
         code, _ = call()
         ok("过期后 401", code == 401, code)
         ok("过期 session 被清掉", TOKEN not in srv._SESSIONS)

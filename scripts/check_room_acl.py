@@ -31,6 +31,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 19895
 ROOM_A = "1900000111"
@@ -73,12 +74,14 @@ def main() -> int:
         st.close()
 
     srv._ROOMS_BASE_DIR = str(tmp)
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     exp = time.time() + 900
-    srv._SESSIONS[TOK_ADMIN] = (exp, "root", "admin", [])
-    srv._SESSIONS[TOK_OWNER] = (exp, "owner", "user", [ROOM_A])
-    srv._SESSIONS[TOK_NOBODY] = (exp, "nobody", "user", [])
+    srv._grant_session(TOK_ADMIN, "root", "admin", [])
+    srv._grant_session(TOK_OWNER, "owner", "user", [ROOM_A])
+    srv._grant_session(TOK_NOBODY, "nobody", "user", [])
 
     # 不要真的启停机器人
     async def _fake_ok(rid):  # noqa: ANN001
@@ -241,8 +244,8 @@ def main() -> int:
         srv._RATE_LIMIT["1.1.1.1"] = [now - 10]          # 活跃
         srv._RATE_LIMIT["2.2.2.2"] = [now - 999]         # 全过期 → 应删条目
         srv._RATE_LIMIT["3.3.3.3"] = []                  # 空列表 → 应删条目
-        srv._SESSIONS["expired-tok"] = (now - 1, "x", "user", [])
-        srv._SESSIONS["live-tok"] = (now + 600, "y", "user", [])
+        srv._grant_session("expired-tok", "x", "user", [], ttl=-1)
+        srv._grant_session("live-tok", "y", "user", [], ttl=600)
         srv._BILI_LOGIN_SESSIONS["old-qr"] = {"created_at": now - 3600, "state": "waiting"}
         srv._BILI_LOGIN_SESSIONS["fresh-qr"] = {"created_at": now - 5, "state": "waiting"}
         purged = srv._purge_stale_state()

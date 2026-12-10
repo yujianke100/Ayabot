@@ -29,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 19896
 TOKEN = "test-session-token"
@@ -58,8 +59,10 @@ def main() -> int:
         (ROOT / "config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8")
 
     srv._ROOMS_BASE_DIR = str(tmp)
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
-    srv._SESSIONS[TOKEN] = (time.time() + 900, "tester", "admin", [])
+    srv._grant_session(TOKEN, "tester", "admin", [])
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     # 外部统计接口走 api_token 认证（全局 token 就够）
     srv._API_TOKEN = TOKEN

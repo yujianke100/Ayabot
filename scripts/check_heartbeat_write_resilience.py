@@ -44,6 +44,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 FAILS: list[str] = []
 SCRATCH = Path(os.environ.get("TMPDIR") or ROOT) / "check_hb_resilience"
@@ -245,7 +246,8 @@ def s4_server_derivation() -> None:
             json.dumps(payload, ensure_ascii=False), encoding="utf-8")
         S.set_rooms_base_dir(str(SCRATCH))
         S._ROOMS_BASE_DIR = str(SCRATCH)
-        S._SESSIONS["hb-token"] = (time.time() + 3600, "admin", "admin", [])
+        _pm_iso.set_rooms_base_dir(str(SCRATCH))
+        S._grant_session("hb-token", "admin", "admin", [])
 
     def row() -> dict:
         class _Req:

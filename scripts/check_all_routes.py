@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path("C:/Users/shinshi/ayabot_dir/Ayabot")
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 import uvicorn  # noqa: E402
 from fastapi.routing import APIRoute  # noqa: E402
 from app.web import server as srv  # noqa: E402
@@ -57,11 +58,13 @@ def main() -> int:
         (ROOT / "config.example.yaml").read_text(encoding="utf-8"), encoding="utf-8")
 
     srv._ROOMS_BASE_DIR = str(tmp)
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._DB_PATH = str(tmp / "data" / "bot.db")
     srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
     srv._API_TOKEN = TOKEN
-    srv._SESSIONS[TOKEN] = (time.time() + 3600, "smoke", "admin", [])
+    srv._grant_session(TOKEN, "smoke", "admin", [])
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     srv._GIFT_CACHE_BUILT = True
     srv._GIFT_PRICE_CACHE = {"辣条": (100, "silver")}

@@ -125,6 +125,163 @@ def static_checks() -> None:
         ok(f"{name} 关闸前断言了 base_dir 隔离", 0 <= guard_at < pop_at,
            f"guard@{guard_at} pop@{pop_at}" if (guard_at < 0 or pop_at < 0 or guard_at > pop_at) else "")
 
+    print("[1g] 自检模式下不许往仓库里写缓存文件")
+    import subprocess as _sp   # 局部导入：后面 [1e] 段才 import，顺序不能依赖
+    srv_src = SERVER.read_text(encoding="utf-8")
+    ok("_save_gift_prices_to_disk 认 AYABOT_TEST_GUARD",
+       'AYABOT_TEST_GUARD' in srv_src.split("def _save_gift_prices_to_disk")[1].split(
+           "async def _build_gift_cache")[0])
+    ok("有 _REPO_ROOT 常量用于判定「会不会落到仓库」", "_REPO_ROOT = " in srv_src)
+    # 真跑：带闸时写仓库根，文件必须一个字节都不动
+    probe2 = (
+        "import os, sys; from pathlib import Path; sys.path.insert(0, %r); "
+        "os.environ['AYABOT_TEST_GUARD']='1'; "
+        "from app.web import server as s; s._ROOMS_BASE_DIR = %r; "
+        "p = Path(%r); before = (p.stat().st_mtime_ns, p.stat().st_size) if p.exists() else None; "
+        "s._save_gift_prices_to_disk({'__gate_probe__': (1, 'gold')}); "
+        "after = (p.stat().st_mtime_ns, p.stat().st_size) if p.exists() else None; "
+        "print('UNCHANGED' if before == after else 'CHANGED')"
+        % (str(ROOT), str(ROOT), str(ROOT / 'data' / 'gift_prices.json')))
+    _env1 = dict(os.environ); _env1.pop("AYABOT_TEST_GUARD", None)
+    _o1 = _sp.run([sys.executable, "-c", probe2], capture_output=True, text=True,
+                  encoding="utf-8", errors="replace", env=_env1).stdout
+    ok("带闸时写到仓库根被拒绝（文件未变）", "UNCHANGED" in _o1, _o1.strip()[-80:])
+
+    print("[1f] 隔离 rooms 根目录时，process_manager 必须跟着隔离")
+    # 事故根因（2026-12-10 实测）：脚本把 `srv._ROOMS_BASE_DIR` 指到临时目录，
+    # 但 `process_manager` 的 base dir 仍默认仓库根 → `_auto_start_rooms` /
+    # `start_room_async` 会去 `仓库根/rooms/<真实房号>` 读**真实配置**，再
+    # `spawn python -m app.main --room <真实房号>`：用用户的真实 B站 凭证连真实
+    # 直播间，并把心跳/pidfile/bot.log 写进用户目录。实测攒出 6 个孤儿进程。
+    # 两套 base dir 必须一起改，否则「隔离了」只是界面上隔离了。
+    import re as _re
+    _missing = []
+    _n = 0
+    for sp in sorted(SCRIPTS.glob("check_*.py")):
+        text = sp.read_text(encoding="utf-8")
+        if not _re.search(r"^\s*\w+\._ROOMS_BASE_DIR\s*=", text, _re.M):
+            continue
+        _n += 1
+        if "set_rooms_base_dir" not in text:
+            _missing.append(sp.name)
+    ok(f"{_n} 个脚本改了 srv._ROOMS_BASE_DIR，全部同时隔离了 process_manager",
+       not _missing, ", ".join(_missing[:8]))
+    # 而且每一条赋值后面**紧跟**的那条语句必须是 set_rooms_base_dir（同一个表达式）。
+    # 用 AST 找「同一个 block 里的下一条语句」，不能按字符距离扫 —— 一个文件里
+    # 有多处赋值时，按距离扫会被「下一处的调用」蒙混过去（反向验证实测假绿）。
+    import ast as _ast3
+    _gap = []
+    _pairs = 0
+    for sp in sorted(SCRIPTS.glob("check_*.py")):
+        try:
+            _tree3 = _ast3.parse(sp.read_text(encoding="utf-8"))
+        except SyntaxError:
+            _gap.append(f"{sp.name}: 语法错误")
+            continue
+        for _node in _ast3.walk(_tree3):
+            for _field in ("body", "orelse", "finalbody"):
+                _block = getattr(_node, _field, None)
+                if not isinstance(_block, list):
+                    continue
+                for _i, _stmt in enumerate(_block):
+                    _is_base_assign = (
+                        isinstance(_stmt, _ast3.Assign)
+                        and any(isinstance(_t, _ast3.Attribute)
+                                and _t.attr == "_ROOMS_BASE_DIR" for _t in _stmt.targets))
+                    if not _is_base_assign:
+                        continue
+                    _pairs += 1
+                    _nxt = _block[_i + 1] if _i + 1 < len(_block) else None
+                    _has = (_nxt is not None and isinstance(_nxt, _ast3.Expr)
+                            and isinstance(_nxt.value, _ast3.Call)
+                            and ((isinstance(_nxt.value.func, _ast3.Name)
+                                  and _nxt.value.func.id == "set_rooms_base_dir")
+                                 or (isinstance(_nxt.value.func, _ast3.Attribute)
+                                     and _nxt.value.func.attr == "set_rooms_base_dir")))
+                    if not _has:
+                        _gap.append(f"{sp.name}:{_stmt.lineno}")
+    ok(f"{_pairs} 条 _ROOMS_BASE_DIR 赋值，下一条语句都是 set_rooms_base_dir",
+       not _gap, ", ".join(_gap[:8]))
+
+    print("[1e] 第二道总闸：不许对真实 rooms/ 起 Bot")
+    ok("runner 设了 AYABOT_TEST_GUARD", 'AYABOT_TEST_GUARD' in runner)
+    pm_src = (ROOT / "app" / "process_manager.py").read_text(encoding="utf-8")
+    ok("process_manager 有 _test_guard_blocks_spawn", "_test_guard_blocks_spawn" in pm_src)
+    # 两条 spawn 路径都必须有闸：子进程 start_room + 同进程 start_bot_in_process
+    import ast as _ast2
+    pm_tree = _ast2.parse(pm_src)
+    def has_guard(fn_name: str) -> bool:
+        fn = next((n for n in _ast2.walk(pm_tree)
+                   if isinstance(n, (_ast2.FunctionDef, _ast2.AsyncFunctionDef))
+                   and n.name == fn_name), None)
+        if fn is None:
+            return False
+        return any(isinstance(c, _ast2.Call)
+                   and ((isinstance(c.func, _ast2.Name) and c.func.id == "_test_guard_blocks_spawn")
+                        or (isinstance(c.func, _ast2.Attribute)
+                            and c.func.attr == "_test_guard_blocks_spawn"))
+                   for c in _ast2.walk(fn))
+    ok("start_room 有闸", has_guard("start_room"))
+    ok("start_bot_in_process 有闸", has_guard("start_bot_in_process"))
+    # 真跑：闸生效时 start_room 必须返回 False 且不 spawn
+    import subprocess as _sp
+    probe = ("import sys; from pathlib import Path; sys.path.insert(0, %r); "
+             "from app import process_manager as pm; "
+             "pm.set_rooms_base_dir(%r); "
+             "print('BLOCKED' if pm._test_guard_blocks_spawn(pm._get_rooms_dir()) else 'OPEN')"
+             % (str(ROOT), str(ROOT)))
+    env2 = dict(os.environ); env2["AYABOT_TEST_GUARD"] = "1"
+    out = _sp.run([sys.executable, "-c", probe], capture_output=True, text=True,
+                  encoding="utf-8", errors="replace", env=env2).stdout
+    ok("对仓库真实 rooms/ 判定为 BLOCKED", "BLOCKED" in out, out.strip()[:60])
+    env3 = dict(os.environ); env3.pop("AYABOT_TEST_GUARD", None)
+    out3 = _sp.run([sys.executable, "-c", probe], capture_output=True, text=True,
+                   encoding="utf-8", errors="replace", env=env3).stdout
+    ok("没设闸时不影响正常运行（OPEN）", "OPEN" in out3, out3.strip()[:60])
+
+    print("[1c] 门禁自身要有「真实部署没被改动」的哨兵")
+    ok("run_all_checks 有指纹快照", "_snapshot_real_state" in runner)
+    ok("覆盖 users/room_states/desired_states 等 data/*.json",
+       '(ROOT / "data").glob("*.json")' in runner)
+    ok("覆盖每个房间的 config.yaml 和 bot.db",
+       '*/config.yaml' in runner and '*/data/bot.db' in runner)
+    ok("有改动就报红并点名", "真实部署被自检改动" in runner)
+    ok("指纹在跑之前采样", runner.find("real_before = _snapshot_real_state()")
+       < runner.find("real_after = _snapshot_real_state()"))
+
+    print("[1d] 造会话的脚本必须先隔离 base_dir（_grant_session 会写 users.json）")
+    # `_SESSIONS[token] = (...)` 以前只写内存，随便造；`_grant_session()` 会**落盘**
+    # 建账号。脚本忘了隔离 `_ROOMS_BASE_DIR` 就往用户真实 users.json 里塞测试账号。
+    import ast as _ast
+    offenders = []
+    n_scripts = 0
+    for sp in sorted(SCRIPTS.glob("check_*.py")):
+        text = sp.read_text(encoding="utf-8")
+        if "_grant_session(" not in text:
+            continue
+        n_scripts += 1
+        tree = _ast.parse(text)
+        grants, bases, inits = [], [], []
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Call):
+                f = node.func
+                name = f.attr if isinstance(f, _ast.Attribute) else (
+                    f.id if isinstance(f, _ast.Name) else "")
+                if name == "_grant_session":
+                    grants.append(node.lineno)
+                elif name == "init_app":
+                    inits.append(node.lineno)
+            if isinstance(node, _ast.Attribute) and node.attr == "_ROOMS_BASE_DIR" \
+                    and isinstance(node.ctx, _ast.Store):
+                bases.append(node.lineno)
+        if not grants:
+            continue
+        first = min(grants)
+        if not (any(l < first for l in inits) or any(l < first for l in bases)):
+            offenders.append(f"{sp.name}@{first}")
+    ok(f"{n_scripts} 个脚本用了 _grant_session，全部先隔离了 base_dir",
+       not offenders, ", ".join(offenders[:6]))
+
     print("[2] _auto_start_rooms / _supervise_loop 里不许出现 stop_room_async")
     src = SERVER.read_text(encoding="utf-8")
     tree = ast.parse(src)

@@ -27,6 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 18967
 MY_ROOM = "1000000001"
@@ -75,13 +76,15 @@ def main() -> int:
             (d / "config.yaml").write_text(example, encoding="utf-8")
 
         srv._ROOMS_BASE_DIR = str(tmp)
+
+        _pm_iso.set_rooms_base_dir(str(tmp))
         srv._ROOM_DB_PATH_CACHE.clear()
         srv._DB_PATH = str(tmp / "data" / "bot.db")
         srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
         srv._API_TOKEN = "t"
         now = time.time()
-        srv._SESSIONS[USER_TOKEN] = (now + 3600, "alice", "user", [MY_ROOM])
-        srv._SESSIONS[STREAMER_TOKEN] = (now + 3600, "bob", "streamer", [MY_ROOM])
+        srv._grant_session(USER_TOKEN, "alice", "user", [MY_ROOM])
+        srv._grant_session(STREAMER_TOKEN, "bob", "streamer", [MY_ROOM])
         srv._rate_limited = lambda ip: False  # type: ignore[assignment]
         srv._GIFT_CACHE_BUILT = True
         srv._GIFT_PRICE_CACHE = {}

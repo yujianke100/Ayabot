@@ -31,6 +31,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 SCRATCH = Path("C:/Users/shinshi/AppData/Local/hermes/cache/scratch/room_delete_bk")
 FAILS: list[str] = []
@@ -100,6 +101,7 @@ def main() -> int:
         shutil.rmtree(SCRATCH)
     SCRATCH.mkdir(parents=True, exist_ok=True)
     srv._ROOMS_BASE_DIR = str(SCRATCH)
+    _pm_iso.set_rooms_base_dir(str(SCRATCH))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._CONFIG_YAML_PATH = str(SCRATCH / "config.yaml")
     (SCRATCH / "config.yaml").write_text("web_ui: {username: ayabot, password: '123456'}\n",

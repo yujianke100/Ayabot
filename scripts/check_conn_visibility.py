@@ -29,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 ROOM = "1946287911"
 PORT = 18846
@@ -57,10 +58,12 @@ def main() -> int:
             yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
         srv._ROOMS_BASE_DIR = str(tmp)
+
+        _pm_iso.set_rooms_base_dir(str(tmp))
         srv._ROOM_DB_PATH_CACHE.clear()
         srv._DB_PATH = str(tmp / "data" / "bot.db")
         srv._API_TOKEN = TOKEN
-        srv._SESSIONS[TOKEN] = (time.time() + 900, "tester", "admin", [])
+        srv._grant_session(TOKEN, "tester", "admin", [])
         srv._rate_limited = lambda ip: False  # type: ignore[assignment]
         # 让房间显示为 running（真实判定要真有 Bot 在跑）
         srv.room_status = lambda rid: "running"  # type: ignore[assignment]

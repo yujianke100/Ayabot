@@ -34,6 +34,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 FAILS: list[str] = []
 SCRATCH = Path(os.environ.get("TMPDIR") or ROOT) / "check_gift_activity"
@@ -94,9 +95,10 @@ def call_rooms_endpoint(root: Path, *, running: bool = True) -> dict:
 
     S.set_rooms_base_dir(str(root))
     S._ROOMS_BASE_DIR = str(root)
+    _pm_iso.set_rooms_base_dir(str(root))
     # 造一个管理员会话，绕开鉴权（这段只测心跳派生）
     token = "check-gift-activity-token"
-    S._SESSIONS[token] = (time.time() + 3600, "admin", "admin", [])
+    S._grant_session(token, "admin", "admin", [])
     # verdict 的后置门禁要求 status == running（进程真的在跑）。
     # 测试环境里没有真进程，必须显式给一个，否则测的就不是那条分支。
     real_status = S.room_status

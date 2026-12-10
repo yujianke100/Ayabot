@@ -109,8 +109,8 @@ def main() -> int:
 
     now = time.time()
     LIM_TOK, ADM_TOK = "tok-limited", "tok-admin"
-    srv._SESSIONS[LIM_TOK] = (now + 3600, "limited", "streamer", [A])
-    srv._SESSIONS[ADM_TOK] = (now + 3600, "ayabot", "admin", [])
+    srv._grant_session(LIM_TOK, "limited", "streamer", [A])
+    srv._grant_session(ADM_TOK, "ayabot", "admin", [])
     LIM = {"Cookie": f"session={LIM_TOK}"}
     ADM = {"Cookie": f"session={ADM_TOK}"}
 

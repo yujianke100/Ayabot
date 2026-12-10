@@ -357,6 +357,13 @@ async def start_bot_in_process(room_id: str) -> bool:
     注意：启动不再阻塞等待凭证校验 —— 登录失效时 Bot 会保持运行并写
     auth_status.json，由 WebUI 引导用户重新扫码，登录后自动恢复。
     """
+    # 同进程模式（冻结 exe）是另一条 spawn 路径，但危害一样：它会用真实凭证
+    # 连真实直播间、把心跳写进用户目录。闸必须与 `start_room()` 完全一致。
+    if _test_guard_blocks_spawn(_get_rooms_dir()):
+        logger.error(
+            "拒绝在当前进程内启动房间 %s：rooms 根目录就是仓库里的真实 rooms/。"
+            "自检脚本必须先隔离 rooms 根目录（AYABOT_TEST_GUARD=1 生效中）。", room_id)
+        return False
     # 检查是否已在运行
     if _inproc_is_running(room_id):
         logger.info("room %s in-process bot already running", room_id)
@@ -551,6 +558,32 @@ def _inproc_is_running(room_id: str) -> bool:
 # ── 子进程模式（常规 Python 运行） ──────────────────────────
 
 
+def _test_guard_blocks_spawn(root: Path) -> bool:
+    """自检/预览模式下的硬闸：不许对**仓库里的真实 rooms/** 起 Bot。
+
+    为什么需要这一层（这是第二类同一事故）：
+      `AYABOT_NO_AUTOSTART` 只挡住「启动时自动把房间拉起来」。但只要哪个自检脚本
+      没隔离 `rooms` 根目录，任何一条 `/api/rooms/<id>/start`（或者直接
+      `start_room()`）都会真的 spawn 一个 `python -m app.main --room <真实房号>` ——
+      用用户**真实的 B站 凭证**连真实直播间，还把心跳/pidfile 写进用户目录。
+      实测在用户机器上攒出过 6 个这样的孤儿进程（3 组父+venv转发），跑了 1 个多小时，
+      自己都不知道。
+      靠「每个脚本记得隔离」不可靠（116 个脚本），所以把闸放在唯一的 spawn 点上，
+      判据是**目标目录是不是仓库里的那份真实 rooms/**。
+
+    只在 `AYABOT_TEST_GUARD=1` 时生效（由 `run_all_checks` 给所有子进程设），
+    正常运行（用户自己启动机器人）完全不受影响。
+    """
+    if os.environ.get("AYABOT_TEST_GUARD") != "1":
+        return False
+    try:
+        target = (Path(root) / "rooms").resolve()
+        repo_rooms = (Path(__file__).resolve().parent.parent / "rooms").resolve()
+    except OSError:
+        return False
+    return target == repo_rooms
+
+
 def start_room(room_id: str) -> bool:
     """启动房间 Bot 子进程。返回 True 表示成功启动。"""
     # 检查是否已在运行
@@ -559,6 +592,12 @@ def start_room(room_id: str) -> bool:
         return True
 
     root = _get_rooms_dir()
+    if _test_guard_blocks_spawn(root):
+        logger.error(
+            "拒绝启动房间 %s：目标目录就是仓库里的真实 rooms/（%s）。"
+            "自检脚本必须先把 rooms 根目录隔离到临时目录（AYABOT_TEST_GUARD=1 生效中）。",
+            room_id, root)
+        return False
     rooms_dir = root / "rooms" / room_id
     config_path = rooms_dir / "config.yaml"
     if not config_path.exists():

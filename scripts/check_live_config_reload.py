@@ -195,7 +195,7 @@ def _http_checks(tmp: Path) -> list[str]:
     if not str(srv._ROOMS_BASE_DIR).startswith(str(tmp)):
         out.append("base_dir 没被隔离")
         return out
-    srv._SESSIONS[token] = (time.time() + 900, "cfg", "admin", [])
+    srv._grant_session(token, "cfg", "admin", [])
     srv._rate_limited = lambda ip: False
 
     reloaded: list[bool] = []

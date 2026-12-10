@@ -35,6 +35,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 PORT = 19891
 ROOM = "1900000888"
@@ -112,12 +113,14 @@ def main() -> int:
     (real_acc / "meta.yaml").write_text("nickname: real\n", encoding="utf-8")
 
     srv._ROOMS_BASE_DIR = str(tmp)
+
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     srv._login_limited = lambda ip, username="": False  # type: ignore[assignment]
     exp = time.time() + 900
-    srv._SESSIONS[TOK_ADMIN] = (exp, "root", "admin", [])
-    srv._SESSIONS[TOK_USER] = (exp, "anchor", "user", [ROOM])
+    srv._grant_session(TOK_ADMIN, "root", "admin", [])
+    srv._grant_session(TOK_USER, "anchor", "user", [ROOM])
 
     async def _fake_ok(rid):  # noqa: ANN001
         return True

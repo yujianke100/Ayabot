@@ -47,6 +47,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+import app.process_manager as _pm_iso
 
 ROOM = "1888888"
 ROOM2 = "1999999"
@@ -139,6 +140,7 @@ def main() -> int:
 
     tzutil.set_config_timezone("Asia/Shanghai")
     srv._ROOMS_BASE_DIR = str(tmp)
+    _pm_iso.set_rooms_base_dir(str(tmp))
     srv._ROOM_DB_PATH_CACHE.clear()
     db = room / "data" / "bot.db"
     # 根库**故意不存在** —— 强制走退化路径，正好是真实多房间部署的形状
@@ -214,6 +216,7 @@ def main() -> int:
     empty = tmp / "empty"
     (empty / "data").mkdir(parents=True, exist_ok=True)
     srv._ROOMS_BASE_DIR = str(empty)
+    _pm_iso.set_rooms_base_dir(str(empty))
     srv._ROOM_DB_PATH_CACHE.clear()
     try:
         for name, fn in calls:
@@ -227,6 +230,7 @@ def main() -> int:
             ok(f"{name} 读不到库时回 404", code == 404, f"status={code}")
     finally:
         srv._ROOMS_BASE_DIR = saved_base
+        _pm_iso.set_rooms_base_dir(saved_base)
         srv._ROOM_DB_PATH_CACHE.clear()
 
     shutil.rmtree(tmp, ignore_errors=True)

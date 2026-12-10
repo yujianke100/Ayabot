@@ -488,30 +488,47 @@ def check_accounts(tmp: Path) -> None:
             ok(f"密码 {pw} → must_reset_password={expect}", flag is expect, flag)
         srv.AUTH_USER, srv.AUTH_PASS = "ayabot", "newpass999"
 
-        print("[7] 删账号守卫（两个删除接口都要拦）")
+        print("[7] 删账号守卫")
+        # **不能删掉当前登录的账号**：实时权限校验上线后，删掉自己的账号会让当前
+        # 会话立刻失效（那是正确行为），后面的断言会全部 401。所以保留当前会话账号，
+        # 另造几个目标账号来测。
         users_path.write_text(json.dumps({}, ensure_ascii=False), encoding="utf-8")
-        srv.AUTH_PASS = "newpass999"
         srv._init_users()
         users = json.loads(users_path.read_text(encoding="utf-8"))
-        users["keeptwo"] = {"password_hash": users["ayabot"]["password_hash"],
-                            "role": "admin", "allowed_rooms": []}
-        users.pop("ayabot", None)
-        users_path.write_text(json.dumps(users, ensure_ascii=False), encoding="utf-8")
-        # 只剩 keeptwo 一个管理员 → 不许删
-        code, resp, _ = http("/api/admin/users/keeptwo", "DELETE", cookie=ck, port=p)
-        ok("admin 接口：不能删掉最后一个管理员", code == 400, f"{code} {resp[:90]}")
-        code, resp, _ = http("/api/users/keeptwo", "DELETE", cookie=ck, port=p)
-        ok("users 接口：不能删掉最后一个管理员", code == 400, f"{code} {resp[:90]}")
+        users["admin2"] = {"password_hash": users["ayabot"]["password_hash"],
+                           "role": "admin", "allowed_rooms": []}
+        users["plain1"] = {"password_hash": users["ayabot"]["password_hash"],
+                           "role": "user", "allowed_rooms": []}
+        users_path.write_text(json.dumps(users, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        srv._USERS_LIVE_CACHE.update({"mtime": -1.0, "size": -1})
+
+        code, resp, _ = http("/api/users/plain1", "DELETE", cookie=ck, port=p)
+        ok("users 接口：能删普通账号", code == 200, f"{code} {resp[:80]}")
         code, resp, _ = http("/api/users/nobody-here", "DELETE", cookie=ck, port=p)
         ok("删不存在的账号回 404", code == 404, f"{code} {resp[:80]}")
+        code, resp, _ = http("/api/admin/users/admin2", "DELETE", cookie=ck, port=p)
+        ok("admin 接口：有别的管理员时可以删", code == 200, f"{code} {resp[:80]}")
 
-        # 再造一个管理员，此时删 keeptwo 允许
+        # 「不能删自己」必须走 HTTP（守卫要靠 request 里的 session 才知道「我是谁」）
+        code, resp, _ = http("/api/users/ayabot", "DELETE", cookie=ck, port=p)
+        ok("HTTP 拦住删自己", code == 400, f"{code} {resp[:90]}")
+        ok("拦住的原因是「当前登录」", "当前登录" in resp, resp[:90])
+
+        # 目标不是自己、且管理员总数只有 1 → 也必须拦
         users = json.loads(users_path.read_text(encoding="utf-8"))
-        users["boss"] = {"password_hash": users["keeptwo"]["password_hash"],
+        users["solo"] = {"password_hash": users["ayabot"]["password_hash"],
                          "role": "admin", "allowed_rooms": []}
-        users_path.write_text(json.dumps(users, ensure_ascii=False), encoding="utf-8")
-        code, resp, _ = http("/api/admin/users/keeptwo", "DELETE", cookie=ck, port=p)
-        ok("有别的管理员时删除是允许的", code == 200, f"{code} {resp[:90]}")
+        users["ayabot"]["role"] = "user"
+        users_path.write_text(json.dumps(users, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        srv._USERS_LIVE_CACHE.update({"mtime": -1.0, "size": -1})
+        g2 = srv._guard_user_deletion("solo")
+        b2 = json.loads(getattr(g2, "body", b"{}") or b"{}")
+        ok("最后一个管理员（不是自己）也拦住", g2 is not None and g2.status_code == 400,
+           getattr(g2, "status_code", None))
+        ok("拦住的原因是「最后一个管理员」", "最后一个管理员" in str(b2.get("error", "")),
+           b2.get("error"))
     finally:
         server.should_exit = True
         th.join(timeout=10)
@@ -627,6 +644,155 @@ def check_no_blocking_config_write() -> None:
        "" if "to_thread" in seg else "又回到事件循环里写了")
 
 
+def check_permission_revocation(tmp: Path) -> None:
+    """管理员改了别人的权限/删了账号，对方**当前会话**必须立刻失效。
+
+    session 里存的是登录那一刻的 `(expiry, username, role, allowed_rooms)`，
+    而 `_touch_session` 每次活跃请求都续期 —— 只要用户一直在用，会话永不自然过期。
+    实测（修之前，真 uvicorn）：
+
+        撤销主播的房间授权 → 旧会话仍能读该房间的排行（200，期望 403）
+        把管理员降级成 user → 旧会话仍能读 /api/general_config 明文密钥（200）
+        直接删掉账号         → 旧会话 /api/me 仍然 200
+
+    修法：session 只负责「你是谁」，「你能做什么」每次实时查 users.json
+    （`_live_users()` 按 mtime+size 缓存，文件变了才真读盘）。
+    """
+    import uvicorn
+
+    from app.config import load_config
+    from app.web import server as srv
+
+    print("[14] 权限撤销 / 降级 / 删账号，旧会话必须立刻失效")
+    tmp.mkdir(parents=True, exist_ok=True)
+    root_cfg = build_deploy(tmp, rooms=("800001", "800002"))
+    srv._SESSIONS.clear()
+    srv.init_app(load_config(str(root_cfg)), config_path=str(root_cfg))
+    srv._rate_limited = lambda ip: False
+    users_path = Path(srv._ROOMS_BASE_DIR) / "data" / "users.json"
+    users = json.loads(users_path.read_text(encoding="utf-8"))
+    users["anchorX"] = {"password_hash": srv._hash_password("anchor123"),
+                        "role": "streamer", "allowed_rooms": ["800001"]}
+    users_path.write_text(json.dumps(users, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    p = PORT + 2
+    server = uvicorn.Server(uvicorn.Config(srv.app, host="127.0.0.1", port=p,
+                                          log_level="error"))
+    th = threading.Thread(target=server.run, daemon=True)
+    th.start()
+    for _ in range(160):
+        if server.started:
+            break
+        time.sleep(0.25)
+    if not server.started:
+        ok("测试服务能在 %d 起来" % p, False, "uvicorn 未启动")
+        return
+    try:
+        def call(path: str, method: str = "GET", cookie: str = "",
+                 body: dict | None = None) -> tuple[int, str]:
+            data = json.dumps(body).encode() if body is not None else None
+            h = {"Content-Type": "application/json"}
+            if cookie:
+                h["Cookie"] = cookie
+            req = urllib.request.Request(f"http://127.0.0.1:{p}{path}", method=method,
+                                         data=data, headers=h)
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    ck = r.headers.get("Set-Cookie") or ""
+                    return r.status, (ck.split(";")[0] if ck else "")
+            except urllib.error.HTTPError as e:
+                return e.code, ""
+
+        def relogin(user: str, pw: str) -> str:
+            return call("/api/login", "POST", body={"username": user, "password": pw})[1]
+
+        anchor_ck = relogin("anchorX", "anchor123")
+        ok("主播能登录", bool(anchor_ck))
+        ok("授权房间可访问", call("/api/rooms/800001/ranking", cookie=anchor_ck)[0] == 200)
+        ok("未授权房间被拦", call("/api/rooms/800002/ranking", cookie=anchor_ck)[0] == 403)
+
+        users = json.loads(users_path.read_text(encoding="utf-8"))
+        users["anchorX"]["allowed_rooms"] = []
+        users_path.write_text(json.dumps(users, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        ok("撤销授权后旧会话立刻拿不到该房间",
+           call("/api/rooms/800001/ranking", cookie=anchor_ck)[0] == 403)
+
+        admin_ck = relogin("ayabot", "oldpass")
+        ok("管理员能读全局配置（含密钥）",
+           call("/api/general_config", cookie=admin_ck)[0] == 200)
+        users = json.loads(users_path.read_text(encoding="utf-8"))
+        users["ayabot"]["role"] = "user"
+        users_path.write_text(json.dumps(users, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        ok("降级成 user 后旧会话立刻读不到密钥接口",
+           call("/api/general_config", cookie=admin_ck)[0] == 403)
+
+        # ── 删账号：必须**每一个**接口都 401，不是只有 /api/me ──
+        # 注意顺序：`_user_role` 一旦判定账号被删就会 pop 掉会话，之后所有探测都
+        # 只是「token 不存在」→ 全是 401，**断言变成平凡真**（反向验证实测假绿）。
+        # 所以这里另造一个账号，先跑探测，最后才验 /api/me。
+        #
+        # 这几条是**端到端**断言（中间件 + 每个端点各自的鉴权都可能兜住），
+        # 不绑定某一个函数 —— 实测把 `_check_auth` 里的账号校验拿掉，它们仍然是
+        # 401（端点自己会查）。留着是因为「删账号后任何接口都不能 200」是用户
+        # 能看见的结论，任何一层被改坏都该在这里报出来。
+        users = json.loads(users_path.read_text(encoding="utf-8"))
+        users["anchorY"] = {"password_hash": srv._hash_password("anchorY123"),
+                            "role": "streamer", "allowed_rooms": ["800001"]}
+        users_path.write_text(json.dumps(users, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        anchorY_ck = relogin("anchorY", "anchorY123")
+        ok("anchorY 能登录且能访问授权房间",
+           bool(anchorY_ck) and call("/api/rooms/800001/ranking", cookie=anchorY_ck)[0] == 200)
+
+        users = json.loads(users_path.read_text(encoding="utf-8"))
+        users.pop("anchorY", None)
+        users.pop("anchorX", None)
+        users_path.write_text(json.dumps(users, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        for probe_path in ("/api/me",
+                           "/api/danmaku_log?room_id=800001",
+                           "/api/rooms/800001/danmaku/dates",
+                           "/api/templates"):
+            code = call(probe_path, cookie=anchorY_ck)[0]
+            ok(f"删账号后 {probe_path.split('?')[0]} 必须是 401", code == 401, code)
+        ok("anchorX（更早被撤权的）旧会话同样失效",
+           call("/api/me", cookie=anchor_ck)[0] == 401)
+
+        # users.json 一时读不到（正在 os.replace / 被杀毒软件锁住）≠ 账号被删。
+        # 这时必须沿用会话快照，否则一次瞬时读失败会把所有已登录设备踢下线，
+        # 而重新登录同样要读这个文件 —— 可恢复的抖动放大成全员锁死。
+        admin_ck2 = relogin("ayabot", "oldpass")
+        ok("改名前管理员可访问", call("/api/me", cookie=admin_ck2)[0] == 200)
+        hidden = users_path.with_name("users.json.hidden")
+        users_path.rename(hidden)
+        try:
+            ok("users.json 读不到时不把人踢下线（沿用会话快照）",
+               call("/api/me", cookie=admin_ck2)[0] == 200,
+               call("/api/me", cookie=admin_ck2)[0])
+            # 这里不能拿 `/api/general_config` 验：上面已经把这个账号降级成 user 了，
+            # 快照里的 role 就是 user，403 才是对的。要验的是「身份没被清空」。
+            _name, _role, _rooms = srv._user_role(admin_ck2.split("=")[-1])
+            ok("读不到时身份也沿用快照（不是降级成匿名）",
+               _name == "ayabot", f"{_name}/{_role}")
+        finally:
+            hidden.rename(users_path)
+        ok("文件回来后仍然正常", call("/api/me", cookie=admin_ck2)[0] == 200)
+        ok("有「读不到」的告警节流时间戳",
+           hasattr(srv, "_USERS_BLIND_WARNED_AT"))
+
+        # 缓存不能「为了实时」变成每个请求都读盘：命中时只 stat 一次
+        from app.web import server as _s
+        ok("有实时权限缓存", isinstance(getattr(_s, "_USERS_LIVE_CACHE", None), dict))
+        ok("_user_role 走实时查表（不是 session 快照）",
+           "_live_users()" in (_s.__dict__.get("_user_role").__doc__ or "")
+           or "_live_users" in __import__("inspect").getsource(_s._user_role))
+    finally:
+        server.should_exit = True
+        th.join(timeout=10)
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="settings_eff_"))
     try:
@@ -641,6 +807,8 @@ def main() -> int:
         check_frontend_routes()
         print()
         check_no_blocking_config_write()
+        print()
+        check_permission_revocation(tmp / "revoke")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print()
