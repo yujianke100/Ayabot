@@ -118,6 +118,28 @@ def main() -> int:
        "_pending_texts" in src[src.index("def _trim_tracking_tables"):src.index("def _check_background_tasks")],
        "否则长时间运行会无限增长（每条外来文本都可能留下一条）")
 
+    print("[6] 队列长度必须夹取（maxsize<=0 = 无上限）")
+    import ast as _ast
+    _bot_src = (ROOT / "app" / "bot.py").read_text(encoding="utf-8")
+    _tree = _ast.parse(_bot_src)
+    _seg = ""
+    for _n in _ast.walk(_tree):
+        if isinstance(_n, _ast.FunctionDef) and _n.name == "__init__":
+            _body = _ast.get_source_segment(_bot_src, _n) or ""
+            if "max_queue_size" in _body:
+                _seg = _body
+                break
+    ok("找得到 max_queue_size 的使用处", bool(_seg))
+    # 只认可执行子句，不认注释：结构断言必须先剥注释（踩过假绿/假红各一次）
+    _code = "\n".join(ln for ln in _seg.splitlines() if not ln.strip().startswith("#"))
+    ok("max_queue_size 先转 int（坏值不会直接进 Queue）", "int(max_queue)" in _code)
+    ok("夹到底线 1（0 不是「不限制」，是「无上限」）",
+       "max(1, min(max_queue, 5000))" in _code.replace(" ", "")
+       or "max(1," in _code, _code.count("max(1,"))
+    ok("Queue 拿到的是夹取后的值",
+       "_msg_queue: asyncio.Queue[OutboundMessage] = asyncio.Queue(maxsize=max_queue)"
+       in _code)
+
     print()
     if fails:
         print(f"FAILED {len(fails)} 项: {fails}")

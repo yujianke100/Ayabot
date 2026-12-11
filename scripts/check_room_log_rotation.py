@@ -112,6 +112,19 @@ def main() -> int:
            1024 * 1024 <= pm._MAX_LOG_BYTES <= 64 * 1024 * 1024,
            f"{pm._MAX_LOG_BYTES // 1024 // 1024} MB")
         ok("行数上限仍是 5000", pm._MAX_LOG_LINES == 5000)
+
+        print("[7] 同进程模式：截断之前必须先摘掉上一轮的 handler")
+        # `truncate_log_file` 是 write_text（mode 'w'，从偏移 0 覆盖）。
+        # 顺序反了（先截断、后 drop）时，上一轮 handler 里没 flush 的日志会在
+        # close 时按**旧偏移**写回去 → 日志里出现「行首被吃掉」的碎片，
+        # 时间还会倒退。真实 bot.log 里发生过。
+        pm_src = (ROOT / "app" / "process_manager.py").read_text(encoding="utf-8")
+        i_drop = pm_src.find("drop_tracked(room_id)")
+        i_trunc = pm_src.find("truncate_log_file(room_log_path)")
+        ok("找得到 drop_tracked(room_id)", i_drop > 0, i_drop)
+        ok("找得到 truncate_log_file(room_log_path)", i_trunc > 0, i_trunc)
+        ok("drop_tracked 早于 truncate_log_file", 0 < i_drop < i_trunc,
+           f"drop@{i_drop} trunc@{i_trunc}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

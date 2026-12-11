@@ -155,7 +155,16 @@ class LiveRobot:
         except Exception as exc:
             self.logger.warning("startup cleanup failed: %s", exc)
 
+        # `asyncio.Queue(maxsize=0)` 是**无上限**（CPython：maxsize <= 0 即无限）。
+        # 用户在配置里把「队列长度」写成 0（以为等于「不限制」）或负数时，
+        # B站 限流退避到 10 秒的那段时间里，一条一条攒下去永远不丢，长直播会
+        # 一直涨。这里夹死在 1..5000，写错也至少是个有界的队列。
         max_queue = getattr(config.rate_limit, 'max_queue_size', 50)
+        try:
+            max_queue = int(max_queue)
+        except (TypeError, ValueError, OverflowError):
+            max_queue = 50
+        max_queue = max(1, min(max_queue, 5000))
         self._msg_queue: asyncio.Queue[OutboundMessage] = asyncio.Queue(maxsize=max_queue)
         self._msg_worker_task: Optional[asyncio.Task[None]] = None
 
@@ -2675,6 +2684,31 @@ class LiveRobot:
             counts = self.store.get_monthly_gift_activity(month_key)
         event_count, gift_num = counts
         if event_count <= 0:
+            # 库里一件礼物都没有。但机器人**可能收到了却没记上**
+            # （匿名连接丢 uid、SEND_GIFT_V2 的 pb 解不开）。那种时候回一句
+            # 「无送礼记录」就是在骗人 —— 用户明明看到满屏礼物在飞。
+            #
+            # 但**必须是「最近还在丢」才说**：这两个计数是累计值，三个月前丢的
+            # 5 件会让这个月每一句回复都挂着「已经漏掉 5 件」，用户会以为现在
+            # 还在漏。和 WebUI 的红条同一个口径（`no_uid_age_seconds` /
+            # `gift_decode_fail_age_seconds` < 900 才算「现在还在发生」），
+            # 只是给关键词回复留更宽的窗口（1 小时），因为它是随口一问。
+            now_ts = time.time()
+            dropped = 0
+            for counter, ts_attr in (("_dropped_no_uid", "_last_no_uid_ts"),
+                                     ("_dropped_gift_decode",
+                                      "_last_gift_decode_fail_ts")):
+                try:
+                    n = int(getattr(self, counter, 0) or 0)
+                    last = float(getattr(self, ts_attr, 0) or 0)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if n > 0 and last and now_ts - last < 3600:
+                    dropped += n
+            if dropped > 0:
+                return (f"统计里还没有记录，但机器人刚刚漏掉 {dropped} 件礼物"
+                        f"（多半是登录凭证失效，或新协议解析失败）。"
+                        f"请到后台房间页面看「礼物没能记上」的提示。")
             return self.config.features.blindbox_no_gift
 
         # 有礼物、但零盲盒 —— 值得记一次
@@ -2858,7 +2892,10 @@ class LiveRobot:
         # 负数更糟（`history[5:]` 只裁头不裁尾）。配置写错不能让内存无限涨。
         try:
             ctx_max = int(ctx_cfg.get("max_messages", 10))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError：config.yaml 里写 `.inf` / `1e400` 时 PyYAML 读成
+            # float('inf')，`int()` 抛的是 OverflowError。漏掉它 → 第一条弹幕
+            # 就把 `_record_chat_context` 打崩（机器人看着在跑但一句不回）。
             ctx_max = 10
         ctx_max = max(1, min(ctx_max, _MAX_CONTEXT_MESSAGES))
 

@@ -244,6 +244,53 @@ def main() -> int:
         ok("图片桶有独立上限", "_RATE_MAX_IMAGE" in src)
         ok("_purge_stale_state 也清图片桶", "_RATE_LIMIT_IMAGE.pop" in src)
 
+        # ── [8] OverflowError：`json.loads` 把 Infinity / 1e400 读成 float('inf')，
+        # 而 `int(float('inf'))` 抛的是 OverflowError，`(TypeError, ValueError)`
+        # **抓不到**。它出现在四个吃外部 JSON 的地方，每一处都真的会出事。
+        print("[8] Infinity 不只是「值脏」：int(inf) 抛的是 OverflowError")
+        gp = tmp / "data" / "gift_prices.json"
+        gp.parent.mkdir(parents=True, exist_ok=True)
+        gp.write_text(json.dumps({"prices": {
+            "辣条": [float("inf"), "gold"],
+            "小花花": [100, "gold"],
+            "坏值": ["abc", "gold"],
+            "结构不对": "100",
+        }}, ensure_ascii=False), encoding="utf-8")
+        srv._GIFT_PRICE_CACHE = {}
+        try:
+            prices = srv._load_gift_prices_from_disk()
+            ok("gift_prices.json 里带 Infinity 不会抛异常", True)
+            ok("坏条目被跳过、好条目仍在",
+               prices.get("小花花") == (100, "gold") and "辣条" not in prices,
+               prices)
+        except Exception as exc:  # noqa: BLE001
+            ok("gift_prices.json 里带 Infinity 不会抛异常", False,
+               f"{type(exc).__name__}: {exc}")
+
+        try:
+            waiting = srv._room_waiting_login(ROOM)
+            ok("auth_status.json 的 pid=Infinity 不会让巡检抛异常", waiting is False, waiting)
+        except Exception as exc:  # noqa: BLE001
+            ok("auth_status.json 的 pid=Infinity 不会让巡检抛异常", False,
+               f"{type(exc).__name__}: {exc}")
+
+        from app.storage import StatsStore  # noqa: PLC0415
+        try:
+            got = StatsStore.normalize_guard_start_time(float("inf"))  # type: ignore[arg-type]
+            ok("大航海 start_time=inf 归一成 0", got == 0, got)
+        except Exception as exc:  # noqa: BLE001
+            ok("大航海 start_time=inf 归一成 0", False, f"{type(exc).__name__}: {exc}")
+
+        ok("四处 int() 的 except 都认 OverflowError",
+           src.count("except (TypeError, ValueError, OverflowError)") >= 2,
+           src.count("except (TypeError, ValueError, OverflowError)"))
+        ok("storage 的 start_time 归一化也认 OverflowError",
+           "(TypeError, ValueError, OverflowError)" in
+           (ROOT / "app" / "storage.py").read_text(encoding="utf-8"))
+        ok("bot.py 的 ctx_max 也认 OverflowError",
+           "(TypeError, ValueError, OverflowError)" in
+           (ROOT / "app" / "bot.py").read_text(encoding="utf-8"))
+
         server.should_exit = True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -22,6 +22,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -290,6 +291,48 @@ def main() -> int:
         none_reply = asyncio.run(ask("#盲盒统计"))
         ok("明细里没有盲盒时才回「无盲盒记录」", "盲盒" in none_reply and 300 not in nums(none_reply),
            none_reply)
+
+        print("[10] 库里一件礼物都没有、但机器人漏掉过礼物 → 不许回「无送礼记录」")
+        # 用户报的形态：「关键词可以触发查看统计，但是所有统计都是 0」。
+        # 如果漏了礼物（匿名连接丢 uid / SEND_GIFT_V2 解不开），而**库里是空的**，
+        # 回「无送礼记录」等于骗人 —— 他明明看到满屏礼物在飞。
+        empty_robot = type(robot).__new__(type(robot))
+        empty_robot.config = robot.config
+        empty_robot.logger = robot.logger
+        empty_robot.store = store
+        empty_robot._blindbox_zero_warned = set()
+
+        def _reply_with(no_uid: int, decode: int, age_s: float = 0.0) -> str:
+            """age_s = 「最后一次丢弃」距今多少秒（用来验证「只报最近还在丢的」）。"""
+            empty_robot._dropped_no_uid = no_uid
+            empty_robot._dropped_gift_decode = decode
+            stamp = time.time() - age_s
+            empty_robot._last_no_uid_ts = stamp if no_uid else 0
+            empty_robot._last_gift_decode_fail_ts = stamp if decode else 0
+            # 一个肯定没有数据的月份
+            return empty_robot._blindbox_empty_reply("month", month_key="1999-01")
+
+        text_clean = _reply_with(0, 0)
+        ok("什么都没漏 → 仍是配置里那句「无送礼记录」",
+           text_clean == robot.config.features.blindbox_no_gift, text_clean[:80])
+
+        text_drop = _reply_with(7, 0)
+        ok("丢过 7 件 → 必须说出来（不许装作没人送礼）",
+           "7" in text_drop and "漏掉" in text_drop, text_drop[:100])
+        ok("说清后果与去处", "后台" in text_drop, text_drop[:100])
+
+        text_decode = _reply_with(0, 3)
+        ok("解码失败 3 件 → 同样要说出来",
+           "3" in text_decode and "漏掉" in text_decode, text_decode[:100])
+
+        # 累计值是「一共丢了多少」，不能因此让这句话永远挂着。
+        # 三个月前丢的 5 件 = 这个月每一句回复都说「还在漏」，用户会以为没修好。
+        text_old = _reply_with(5, 0, age_s=7200)
+        ok("两小时前丢的、现在没在丢 → 退回「无送礼记录」",
+           text_old == robot.config.features.blindbox_no_gift, text_old[:80])
+        text_old_dec = _reply_with(0, 4, age_s=7200)
+        ok("解码失败也是同样口径（过期就不提）",
+           text_old_dec == robot.config.features.blindbox_no_gift, text_old_dec[:80])
 
         store.close() if hasattr(store, "close") else None
     finally:

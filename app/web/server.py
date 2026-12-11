@@ -1367,7 +1367,19 @@ def _login_record_fail(ip: str, username: str) -> None:
 
 
 def _login_clear(ip: str, username: str) -> None:
-    _LOGIN_FAILS.pop(f"ip:{ip}", None)
+    """登录成功后清掉**这个用户名**的失败计数。
+
+    以前这里把 `ip:{ip}` 也一起 pop 掉。后果是一个**现成的限速绕过**：
+    任何一次成功登录都会把这个 IP 的爆破额度清零 —— 攻击者只要手里有
+    任意一个能登录的账号（自己的、同事的、还没改过默认密码的），
+    每撞 19 次就登录一次重置，20 次/5 分钟的 IP 限速形同虚设。
+
+    所以 IP 维度的失败计数**不清零**，让它按 `_LOGIN_WINDOW`（5 分钟）
+    自然过期 —— 正常用户偶尔打错几次密码，过期后照常可用；
+    而靠「登录一次重置一次」刷额度这条路就断了。
+
+    `ip` 参数保留（调用方和自检都按两参数调用），只是不再用它做清零。
+    """
     _LOGIN_FAILS.pop(f"user:{username.lower()}", None)
 
 
@@ -1467,7 +1479,14 @@ def _load_gift_prices_from_disk() -> dict[str, tuple[int, str]]:
         try:
             price, coin = val
             out[str(name)] = (int(price), str(coin))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError 不是理论问题：`json.loads` 把 `Infinity` / `1e400`
+            # 读成 float('inf')（**这是合法 JSON 输入**，Python 的 json 默认接受），
+            # 而 `int(float('inf'))` 抛的是 OverflowError，`(TypeError, ValueError)`
+            # 抓不到 → 整个函数抛出去。
+            # 它被 `_build_gift_cache()` 和 XML 导入接口调用，后果是：礼物价格表
+            # 整个建不起来（导入时所有金额都算成 0），而且那个后台任务每 5 分钟
+            # 重建一次、每次都在同一行崩。
             continue
     return out
 
@@ -2093,7 +2112,11 @@ def _room_waiting_login(room_id: str) -> bool:
         return False
     try:
         status_pid = int(st.get("pid") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError：`auth_status.json` 里写着 `Infinity`（json.loads 接受）
+        # 时 `int(float('inf'))` 抛的不是 ValueError。漏掉它 → 这个函数抛异常 →
+        # `_supervise_once` 里那间房的每一次巡检都以「check error」结束，
+        # 于是**永远不重启也不会写崩溃横幅** = 用户看到「机器人莫名其妙关了」。
         return False
     if status_pid <= 0:
         return False
@@ -2353,7 +2376,7 @@ async def _auth_gate(request: Request, call_next):
     # API paths need auth
     if not _check_auth(request):
         if path.startswith("/api/"):
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return JSONResponse({"error": "未登录或登录已过期，请刷新页面重新登录", "hint": "unauthorized"}, status_code=401)
         return FastResponse(
             content='<script>window.location.href="/"</script>',
             status_code=302,
@@ -2364,11 +2387,11 @@ async def _auth_gate(request: Request, call_next):
     _m_room = _ROOM_PATH_RE.match(path)
     if _m_room and not _valid_ident(_m_room.group(1)):
         logger.warning("拒绝非法房间号: %r (%s %s)", _m_room.group(1), request.method, path)
-        return JSONResponse({"error": "invalid room id"}, status_code=400)
+        return JSONResponse({"error": "房间号不合法"}, status_code=400)
     _m_acc = _ACCOUNT_PATH_RE.match(path)
     if _m_acc and not _valid_ident(_m_acc.group(1)):
         logger.warning("拒绝非法账号 uid: %r (%s %s)", _m_acc.group(1), request.method, path)
-        return JSONResponse({"error": "invalid uid"}, status_code=400)
+        return JSONResponse({"error": "uid 不合法"}, status_code=400)
 
     # ── Role-based access control ──
     _, role, _ = _get_current_role(request)
@@ -2390,17 +2413,17 @@ async def _auth_gate(request: Request, call_next):
         username_early, _, _ = _get_current_role(request)
         # Blocked paths for regular users
         if path.startswith("/api/admin/"):
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
         if path == "/api/general_config" and method == "POST":
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
         if path == "/api/llm_config" and method == "POST":
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
         if path in ("/api/users", "/api/users/update", "/api/users/admin_password") or \
            path.startswith("/api/users/"):
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
         # 新建房间是管理员操作
         if path.rstrip("/") == "/api/rooms" and method == "POST":
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
         # 全局密钥类接口：这些响应里带**明文** LLM api_key
         # （/api/general_config 的 llm.api_key、/api/llm_config 的 api_key、
@@ -2408,7 +2431,7 @@ async def _auth_gate(request: Request, call_next):
         # 普通账号只需要管自己的房间，不该看到管理员的密钥。
         if path in _SECRET_PATHS or path.startswith(_ADMIN_ONLY_PREFIXES):
             logger.warning("ACL deny: user=%s 读取全局密钥接口 %s", username_early, path)
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
         # ── 房间级 ACL + 写操作默认拒绝 ──
         # 以前这里**完全没校验 allowed_rooms**：`/api/rooms/{id}/*` 的 24 个接口
@@ -2426,7 +2449,7 @@ async def _auth_gate(request: Request, call_next):
                 "ACL deny: user=%s room=%s path=%s (allowed=%s)",
                 username, m.group(1), path, allowed,
             )
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
         # 1b) **查询参数里的 room_id 也要过同一道闸**。
         # 路径 ACL 只看得见 `/api/rooms/{id}/...`，而有些端点把房间号放在
@@ -2438,13 +2461,13 @@ async def _auth_gate(request: Request, call_next):
             if not _valid_ident(qs_room):
                 logger.warning("ACL deny: 查询参数 room_id 非法 %r (%s %s)",
                                qs_room, method, path)
-                return JSONResponse({"error": "invalid room id"}, status_code=400)
+                return JSONResponse({"error": "房间号不合法"}, status_code=400)
             if qs_room not in allowed_set:
                 logger.warning(
                     "ACL deny: user=%s 查询参数 room=%s path=%s (allowed=%s)",
                     username, qs_room, path, allowed,
                 )
-                return JSONResponse({"error": "forbidden"}, status_code=403)
+                return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
         # 2) 写操作默认拒绝，只放行明确白名单
         if method in ("POST", "PUT", "PATCH", "DELETE"):
@@ -2455,7 +2478,7 @@ async def _auth_gate(request: Request, call_next):
                     "ACL deny: user=%s 无权执行 %s %s（普通账号只允许启停/改自己房间与改密码）",
                     username, method, path,
                 )
-                return JSONResponse({"error": "forbidden"}, status_code=403)
+                return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
     return await _serve_with_cookie_slide(request, call_next)
 
@@ -2474,7 +2497,7 @@ async def api_login(request: Request):
     except ValueError:
         cl = 0
     if cl > _LOGIN_MAX_BODY:
-        return JSONResponse({"error": "payload too large"}, status_code=413)
+        return JSONResponse({"error": "登录请求太大了"}, status_code=413)
 
     body, _bad_body = await _json_object(request)
     if _bad_body is not None:
@@ -2501,7 +2524,7 @@ async def api_login(request: Request):
             must_reset = user_info.get("must_reset_password", False)
         else:
             _login_record_fail(client_ip, username)
-            return JSONResponse({"error": "wrong credentials"}, status_code=403)
+            return JSONResponse({"error": "用户名或密码不对", "hint": "bad_credentials"}, status_code=403)
     # 空密码一律不许登录：配置里 `web_ui.password: ""`（用户手改配置、
     # 或者从别处拷来一份没填密码的 config.yaml）时，`password == AUTH_PASS`
     # 会退化成 `"" == ""` —— 知道用户名就能进管理员。和外部 API 的
@@ -2513,7 +2536,7 @@ async def api_login(request: Request):
         allowed_rooms = []
     else:
         _login_record_fail(client_ip, username)
-        return JSONResponse({"error": "wrong credentials"}, status_code=403)
+        return JSONResponse({"error": "用户名或密码不对", "hint": "bad_credentials"}, status_code=403)
 
     _login_clear(client_ip, username)
 
@@ -2547,7 +2570,7 @@ async def api_me(request: Request):
     token = request.cookies.get("session", "")
     username, role, allowed = _user_role(token)
     if not username:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"error": "未登录或登录已过期，请刷新页面重新登录", "hint": "unauthorized"}, status_code=401)
     must_reset = False
     try:
         users = _load_users()
@@ -2834,7 +2857,7 @@ async def api_delete_old(request: Request):
         before_ts = tzutil.range_before(date_str)
         cut_month = tzutil.month_str(before_ts)
     except ValueError:
-        return JSONResponse({"error": "bad date format, use YYYY-MM-DD"}, status_code=400)
+        return JSONResponse({"error": "日期格式不对，应为 YYYY-MM-DD"}, status_code=400)
 
     try:
         # 删一整段历史 + 重算聚合是秒级的（大库更久），必须放线程里。
@@ -2945,7 +2968,7 @@ async def api_proxy_image(url: str):
     reason = _check_proxy_image_url(url)
     if reason:
         logger.warning("proxy_image rejected (%s): %s", reason, url[:200])
-        return JSONResponse({"error": f"url not allowed: {reason}"}, status_code=400)
+        return JSONResponse({"error": f"这个图片地址不被允许（只支持 B站 图床/公开图片站）：{reason}"}, status_code=400)
 
     # 1. 检查磁盘缓存（读盘放线程里：exe 模式下 WebUI 和所有房间共用一条事件循环）
     cached = await asyncio.to_thread(_load_image_cache, url)
@@ -3118,7 +3141,7 @@ async def api_save_llm_config(request: Request):
         logger.info("llm config saved to %s", cfg_path)
     except Exception as exc:
         logger.warning("failed to save config.yaml: %s", exc)
-        return JSONResponse({"error": f"save failed: {exc}"}, status_code=500)
+        return JSONResponse({"error": f"保存失败：{exc}"}, status_code=500)
 
     return {"ok": True}
 
@@ -3243,16 +3266,16 @@ async def api_bili_login_save(request: Request):
     session_id = body.get("session_id", "")
     sess = _BILI_LOGIN_SESSIONS.get(session_id)
     if not sess:
-        return {"ok": False, "error": "session expired"}
+        return {"ok": False, "error": "扫码会话已过期，请重新点「扫码登录」"}
 
     qr = sess["qr"]
     if not qr.has_done():
-        return {"ok": False, "error": "login not completed"}
+        return {"ok": False, "error": "还没扫码确认，请用 B站 App 扫码并在手机上点确认"}
 
     try:
         credential = qr.get_credential()
     except Exception as exc:
-        return {"ok": False, "error": f"get credential failed: {exc}"}
+        return {"ok": False, "error": f"读取登录凭证失败：{exc}"}
 
     # 保存凭据
     cookies = credential.get_cookies()
@@ -3375,7 +3398,7 @@ async def api_save_template(request: Request):
     name = _sfield(body, "name").strip()
     config = body.get("config", {})
     if not name or not config:
-        return JSONResponse({"error": "name and config required"}, status_code=400)
+        return JSONResponse({"error": "需要同时提供名称和配置"}, status_code=400)
 
     data = _load_templates()
     key = f"{ttype}_templates"
@@ -3608,7 +3631,7 @@ async def api_update_user(request: Request):
         return _bad_body
     username = _sfield(body, "username").strip()
     if not username:
-        return JSONResponse({"error": "username required"}, status_code=400)
+        return JSONResponse({"error": "请填写用户名"}, status_code=400)
 
     users = _load_users()
     password = body.get("password", "")
@@ -3626,7 +3649,7 @@ async def api_update_user(request: Request):
         users[username]["role"] = role
         users[username]["allowed_rooms"] = rooms
     else:
-        return JSONResponse({"error": "user not found and no password provided"}, status_code=400)
+        return JSONResponse({"error": "用户不存在；新建账号时必须填密码"}, status_code=400)
 
     _save_users(users)
     return {"ok": True}
@@ -3649,7 +3672,7 @@ def _guard_user_deletion(username: str, request: Request | None = None) -> JSONR
     """
     users = _load_users()
     if username not in users:
-        return JSONResponse({"error": "user not found"}, status_code=404)
+        return JSONResponse({"error": "用户不存在"}, status_code=404)
     if request is not None:
         me, _role, _rooms = _user_role(request.cookies.get("session", ""))
         if me and me == username:
@@ -3700,14 +3723,14 @@ async def api_set_admin_password(request: Request):
         return _bad_body
     new_pass = _sfield(body, "password").strip()
     if len(new_pass) < 4:
-        return JSONResponse({"error": "password too short"}, status_code=400)
+        return JSONResponse({"error": "密码太短（至少 6 位）"}, status_code=400)
 
     token = request.cookies.get("session", "")
     username, role, _ = _user_role(token)
     if not username:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"error": "未登录或登录已过期，请刷新页面重新登录", "hint": "unauthorized"}, status_code=401)
     if role != "admin":
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
     users = _load_users()
     if username not in users:
@@ -3752,13 +3775,13 @@ async def api_admin_create_user(request: Request):
     username = _sfield(body, "username").strip()
     password = _sfield(body, "password").strip()
     if not username or not password:
-        return JSONResponse({"error": "username and password required"}, status_code=400)
+        return JSONResponse({"error": "请填写用户名和密码"}, status_code=400)
     if len(password) < 4:
-        return JSONResponse({"error": "password too short"}, status_code=400)
+        return JSONResponse({"error": "密码太短（至少 6 位）"}, status_code=400)
 
     users = _load_users()
     if username in users:
-        return JSONResponse({"error": "user already exists"}, status_code=409)
+        return JSONResponse({"error": "这个用户名已经存在"}, status_code=409)
 
     role = _sfield(body, "role", "user") or "user"
     allowed_rooms = body.get("allowed_rooms", [])
@@ -3780,12 +3803,12 @@ async def api_admin_update_user(username: str, request: Request):
 
     users = _load_users()
     if username not in users:
-        return JSONResponse({"error": "user not found"}, status_code=404)
+        return JSONResponse({"error": "用户不存在"}, status_code=404)
 
     password = _sfield(body, "password").strip()
     if password:
         if len(password) < 4:
-            return JSONResponse({"error": "password too short"}, status_code=400)
+            return JSONResponse({"error": "密码太短（至少 6 位）"}, status_code=400)
         users[username]["password_hash"] = _hash_password(password)
         users[username]["must_reset_password"] = False
 
@@ -3838,25 +3861,25 @@ async def api_user_change_password(request: Request):
     token = request.cookies.get("session", "")
     username, role, _ = _user_role(token)
     if not username:
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"error": "未登录或登录已过期，请刷新页面重新登录", "hint": "unauthorized"}, status_code=401)
 
     old_password = body.get("old_password", "")
     new_password = _sfield(body, "new_password").strip()
     new_username = _sfield(body, "new_username").strip()
 
     if not old_password or not new_password:
-        return JSONResponse({"error": "old_password and new_password required"}, status_code=400)
+        return JSONResponse({"error": "请填写旧密码和新密码"}, status_code=400)
     if len(new_password) < 4:
-        return JSONResponse({"error": "password too short"}, status_code=400)
+        return JSONResponse({"error": "密码太短（至少 6 位）"}, status_code=400)
 
     users = _load_users()
     user_info = users.get(username)
     if not user_info:
-        return JSONResponse({"error": "user not found"}, status_code=404)
+        return JSONResponse({"error": "用户不存在"}, status_code=404)
 
     stored_hash = user_info.get("password_hash", "")
     if stored_hash and stored_hash != _hash_password(old_password):
-        return JSONResponse({"error": "wrong password"}, status_code=403)
+        return JSONResponse({"error": "密码不对"}, status_code=403)
 
     # 允许修改用户名
     if new_username and new_username != username:
@@ -5032,7 +5055,7 @@ async def api_create_room(request: Request):
 
     anchor_uid = body.get("anchor_uid")
     if not anchor_uid:
-        return JSONResponse({"error": "anchor_uid is required"}, status_code=400)
+        return JSONResponse({"error": "请填写主播 UID"}, status_code=400)
 
     # 检查直播间号
     room_display_id = body.get("room_display_id")
@@ -5251,7 +5274,7 @@ async def api_delete_room(room_id: str):
     rooms_root = _base() / DEFAULT_ROOMS_DIR
     room_dir = _safe_subdir(rooms_root, str(room_id))
     if room_dir is None:
-        return JSONResponse({"error": "invalid room id"}, status_code=400)
+        return JSONResponse({"error": "房间号不合法"}, status_code=400)
 
     backup_path, backup_note = ("", "")
     if room_dir.exists():
@@ -5320,7 +5343,7 @@ async def api_get_room_config(room_id: str, request: Request):
     from app.config import get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
-        return JSONResponse({"error": "room not found"}, status_code=404)
+        return JSONResponse({"error": "这个房间不存在（可能已被删除）"}, status_code=404)
     from app.config import load_config, config_to_dict
     try:
         cfg = load_config(str(cfg_path))
@@ -5340,7 +5363,7 @@ async def api_save_room_config(room_id: str, request: Request):
     from app.config import get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
-        return JSONResponse({"error": "room not found"}, status_code=404)
+        return JSONResponse({"error": "这个房间不存在（可能已被删除）"}, status_code=404)
     # 不能 200 + {"ok": false}：前端有多处只判断 `res.ok`
     # （例如「保存 AI 配置时顺带写房间」，以及「新建房间后套用模板」），
     # 那些调用会把失败当成功 —— 用户看到「已保存」，实际磁盘还是旧配置，
@@ -5367,7 +5390,7 @@ async def api_room_config_export(room_id: str, request: Request):
     from app.config import get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
-        return JSONResponse({"error": "room not found"}, status_code=404)
+        return JSONResponse({"error": "这个房间不存在（可能已被删除）"}, status_code=404)
     try:
         from app.config import load_config, config_to_dict
         cfg = load_config(str(cfg_path))
@@ -5387,7 +5410,7 @@ async def api_room_config_import(room_id: str, request: Request):
     from app.config import get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
-        return JSONResponse({"error": "room not found"}, status_code=404)
+        return JSONResponse({"error": "这个房间不存在（可能已被删除）"}, status_code=404)
     err = await asyncio.to_thread(_save_cfg_or_error, body, str(cfg_path), "配置导入")
     if err is not None:
         return err
@@ -5537,7 +5560,7 @@ def _raw_config_guard(room_id: str) -> tuple[dict, Path, JSONResponse | None]:
     """三个「改 config.yaml」的接口共用：读配置 + 给出合适的错误响应。"""
     cfg_path, raw, err = _load_room_raw_config_state(room_id)
     if raw is None and not err:
-        return {}, cfg_path, JSONResponse({"error": "room not found"}, status_code=404)
+        return {}, cfg_path, JSONResponse({"error": "这个房间不存在（可能已被删除）"}, status_code=404)
     if raw is None:
         return {}, cfg_path, JSONResponse(
             {"ok": False, "error": err, "config_error": True}, status_code=422)
@@ -5715,7 +5738,7 @@ async def api_llm_config_import(request: Request):
                           yaml.dump(raw, default_flow_style=False, allow_unicode=True),
                           backup=True)
     except Exception as exc:
-        return JSONResponse({"error": f"save failed: {exc}"}, status_code=500)
+        return JSONResponse({"error": f"保存失败：{exc}"}, status_code=500)
     return {"ok": True}
 
 
@@ -5804,7 +5827,7 @@ async def api_bili_login_account(request: Request):
     try:
         from bilibili_api import login_v2  # noqa: PLC0415
     except Exception:
-        return JSONResponse({"error": "bilibili_api not available"}, status_code=500)
+        return JSONResponse({"error": "B站 接口库没装好，无法查询（请重装或联系作者）"}, status_code=500)
 
     qr = login_v2.QrCodeLogin(platform=login_v2.QrCodeLoginChannel.WEB)
     await qr.generate_qrcode()
@@ -5848,12 +5871,12 @@ async def api_save_account_credential(request: Request):
     sess = _BILI_LOGIN_SESSIONS.get(session_id)
     if not sess:
         logger.warning("bili save: session not found: %s", session_id)
-        return {"ok": False, "error": "session expired"}
+        return {"ok": False, "error": "扫码会话已过期，请重新点「扫码登录」"}
 
     qr = sess["qr"]
     if not qr.has_done() and not sess.get("cred_cookies"):
         logger.warning("bili save: login not completed for session %s", session_id)
-        return {"ok": False, "error": "login not completed"}
+        return {"ok": False, "error": "还没扫码确认，请用 B站 App 扫码并在手机上点确认"}
 
     target_uid = sess.get("target_uid", "")
     if not target_uid:
@@ -5869,7 +5892,7 @@ async def api_save_account_credential(request: Request):
             credential = qr.get_credential()
         except Exception as exc:
             logger.warning("bili save: get credential failed: %s", exc)
-            return {"ok": False, "error": f"get credential failed: {exc}"}
+            return {"ok": False, "error": f"读取登录凭证失败：{exc}"}
         cookies = credential.get_cookies()
 
     # 统一重建 credential（供 nav 兜底等后续使用）
@@ -6085,7 +6108,7 @@ async def api_update_account_nickname(uid: str, request: Request):
         return _bad_body
     nickname = _sfield(body, "nickname").strip()
     if not nickname:
-        return JSONResponse({"error": "nickname required"}, status_code=400)
+        return JSONResponse({"error": "请填写昵称"}, status_code=400)
     meta_path = _get_account_dir(uid) / "meta.yaml"
     try:
         meta = yaml_load_text(meta_path.read_text(encoding='utf-8')) if meta_path.exists() else {}
@@ -6101,11 +6124,11 @@ async def api_verify_account_credential(uid: str):
     """验证 B站 凭证是否仍然有效."""
     cred_path = _get_account_dir(uid) / "credential.json"
     if not cred_path.exists():
-        return {"valid": False, "error": "no credential"}
+        return {"valid": False, "error": "这个账号还没有登录凭证，请先扫码登录"}
     try:
         cred_data = json.loads(cred_path.read_text(encoding="utf-8"))
     except Exception:
-        return {"valid": False, "error": "corrupted credential"}
+        return {"valid": False, "error": "账号凭证文件损坏了，请重新扫码登录"}
     try:
         from bilibili_api import Credential  # noqa: PLC0415
         credential = Credential(
@@ -6228,7 +6251,7 @@ async def api_room_log_export(room_id: str):
     from app.config import get_room_path
     log_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "bot.log"
     if not log_path.exists():
-        return JSONResponse({"error": "log not found"}, status_code=404)
+        return JSONResponse({"error": "日志文件不存在（房间可能还没运行过）"}, status_code=404)
     # 流式返回（FileResponse）而不是 read_text()：日志可能几十上百 MB，
     # 整份读进内存再交给 Response 会翻倍占用，还会卡住事件循环。
     try:
@@ -7030,7 +7053,7 @@ async def api_import_danmaku_xml(room_id: str, request: Request):
 
     _, role, _ = _get_current_role(request)
     if role != "admin":
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
     room_dir = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR)
     if not (room_dir / "config.yaml").exists():
@@ -7109,7 +7132,7 @@ async def api_list_imports(room_id: str, request: Request):
 
     _, role, _ = _get_current_role(request)
     if role != "admin":
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
@@ -7137,7 +7160,7 @@ async def api_delete_import(room_id: str, request: Request):
 
     _, role, _ = _get_current_role(request)
     if role != "admin":
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
     source = request.query_params.get("source", "").strip()
     if not source.startswith("xml:"):
@@ -7182,7 +7205,7 @@ async def api_stats_check(room_id: str, request: Request):
 
     _, role, _ = _get_current_role(request)
     if role != "admin":
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
@@ -7216,7 +7239,7 @@ async def api_stats_repair(room_id: str, request: Request):
 
     _, role, _ = _get_current_role(request)
     if role != "admin":
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
@@ -7334,7 +7357,7 @@ async def api_room_delete_old(room_id: str, request: Request):
     date_str = body.get("date", "")
     data_type = body.get("type", "gift")
     if not date_str:
-        return JSONResponse({"error": "date required"}, status_code=400)
+        return JSONResponse({"error": "请选择日期"}, status_code=400)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
@@ -7511,13 +7534,13 @@ async def api_get_danmaku_log(request: Request, room_id: str = "", limit: int = 
     管理员省略 room_id 时仍然读全局库。
     """
     if room_id and not _valid_ident(room_id):
-        return JSONResponse({"error": "invalid room id"}, status_code=400)
+        return JSONResponse({"error": "房间号不合法"}, status_code=400)
     _, role, allowed = _get_current_role(request)
     if role != "admin":
         if not room_id or room_id not in set(allowed or []):
             logger.warning("ACL deny: 查询参数 room_id=%r 不在本人房间列表 %s 内",
                            room_id, allowed)
-            return JSONResponse({"error": "forbidden"}, status_code=403)
+            return JSONResponse({"error": "没有权限执行这个操作", "hint": "forbidden"}, status_code=403)
     try:
         db_path = _room_db_path(room_id) if room_id else Path(_DB_PATH)
         if not db_path.exists():
@@ -7550,7 +7573,7 @@ async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
     """按日期导出弹幕为 CSV（`dates=` 支持多选的非连续日期）。"""
     db_path = _room_db_path(room_id)
     if not db_path.exists():
-        return JSONResponse({"error": "no data"}, status_code=404)
+        return JSONResponse({"error": "没有数据"}, status_code=404)
     try:
         ranges = _parse_dates_param(dates)
         text = await asyncio.to_thread(
@@ -7658,15 +7681,15 @@ async def api_external_user_stats(
     需要 Token 认证：?token=xxx 或 Authorization: Bearer xxx
     """
     if not _verify_api_token(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"error": "未登录或登录已过期，请刷新页面重新登录", "hint": "unauthorized"}, status_code=401)
     # room_id 直接进 `_room_db_path()` 拼路径。`_verify_api_token` 里已经拒了
     # 非法标识符，这里再显式给一个 400 —— 免得以后有人改了 token 校验
     # 就把路径穿越的口子重新打开（这条参数**不在**路径里，中间件看不见）。
     if room_id and not _valid_ident(room_id):
-        return JSONResponse({"error": "invalid room id"}, status_code=400)
+        return JSONResponse({"error": "房间号不合法"}, status_code=400)
 
     if not uid:
-        return JSONResponse({"error": "uid is required"}, status_code=400)
+        return JSONResponse({"error": "请提供 uid"}, status_code=400)
 
     # 确定数据库路径
     if room_id:
@@ -7675,7 +7698,7 @@ async def api_external_user_stats(
         db_path = Path(_DB_PATH)
 
     if not db_path.exists():
-        return JSONResponse({"error": "room data not found"}, status_code=404)
+        return JSONResponse({"error": "房间数据不存在"}, status_code=404)
     try:
         # 查询 + 拼结果整段放线程：同步跑会冻住事件循环（见函数注释）
         return await asyncio.to_thread(_external_user_stats_blocking, db_path, uid, period)
@@ -8106,15 +8129,15 @@ async def api_external_ranking(
     需要 Token 认证：?token=xxx
     """
     if not _verify_api_token(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"error": "未登录或登录已过期，请刷新页面重新登录", "hint": "unauthorized"}, status_code=401)
     if not room_id:
-        return JSONResponse({"error": "room_id is required"}, status_code=400)
+        return JSONResponse({"error": "请提供 room_id"}, status_code=400)
     if not _valid_ident(room_id):
-        return JSONResponse({"error": "invalid room id"}, status_code=400)
+        return JSONResponse({"error": "房间号不合法"}, status_code=400)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
-        return JSONResponse({"error": "room data not found"}, status_code=404)
+        return JSONResponse({"error": "房间数据不存在"}, status_code=404)
     try:
         # 查询 + 拼结果整段放线程：同步跑会冻住事件循环（见函数注释）
         return await asyncio.to_thread(_external_ranking_blocking, db_path, period, gift_type, limit)
@@ -8194,15 +8217,15 @@ async def api_external_room_stats(
     需要 Token 认证：?token=xxx
     """
     if not _verify_api_token(request):
-        return JSONResponse({"error": "unauthorized"}, status_code=401)
+        return JSONResponse({"error": "未登录或登录已过期，请刷新页面重新登录", "hint": "unauthorized"}, status_code=401)
     if not room_id:
-        return JSONResponse({"error": "room_id is required"}, status_code=400)
+        return JSONResponse({"error": "请提供 room_id"}, status_code=400)
     if not _valid_ident(room_id):
-        return JSONResponse({"error": "invalid room id"}, status_code=400)
+        return JSONResponse({"error": "房间号不合法"}, status_code=400)
 
     db_path = _room_db_path(room_id)
     if not db_path.exists():
-        return JSONResponse({"error": "room data not found"}, status_code=404)
+        return JSONResponse({"error": "房间数据不存在"}, status_code=404)
     try:
         # 查询 + 拼结果整段放线程：同步跑会冻住事件循环（见函数注释）
         return await asyncio.to_thread(_external_room_stats_blocking, db_path, period)
@@ -8606,6 +8629,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <!-- ══════ 主界面 ══════ -->
 <div v-if="loggedIn">
+<!-- 会话过期横幅：任何一个接口回 401 就出现（见 setup 里的 window.fetch 包装）。
+     只提示、不切页面 —— 用户可能正在编辑配置，一页切走等于把内容全丢了。 -->
+<div v-if="sessionExpired" class="mb-3 sm:mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-sm text-red-700">
+    <span class="font-bold">🔒 登录已过期</span>
+    <span class="flex-1 min-w-0">后台会话失效了，页面上的数据不会再自动更新。请重新登录后继续操作（房间机器人在后台照常运行）。</span>
+    <button @click="reloginNow()" class="flex-shrink-0 rounded-lg bg-red-500 px-3 py-1.5 text-white hover:bg-red-600">重新登录</button>
+</div>
 <header class="mb-4 sm:mb-6 flex flex-wrap items-center bg-white p-3 sm:p-4 rounded-xl shadow-sm gap-2">
     <h1 class="text-base sm:text-xl font-bold text-blue-600 flex-shrink-0 flex items-center gap-1.5"><img src="/icon-192.png" alt="Ayabot" class="w-5 h-5 sm:w-6 sm:h-6 rounded-md flex-shrink-0">Ayabot</h1>
     <div class="flex-1 min-w-0"></div>
@@ -10823,6 +10853,36 @@ createApp({
         const loginUser = ref('');
         const loginPass = ref('');
         const loginErr = ref('');
+        // 会话过期的统一引导。
+        //
+        // 整个前端有 77 处 fetch()，只有 16 处自己判了 `res.status === 401`；
+        // 其余（排行榜、导出、房间配置保存、账号管理、日志、统计自检…）在会话
+        // 过期后都会走到 `if (!res.ok) throw new Error(await res.text())` →
+        // 界面上写「加载失败: {"error":"unauthorized"}」，页面还是那个坏页面。
+        // 用户看到的是「一打开就报错」，而不是「请重新登录」。
+        //
+        // 这里在一个地方兜：包一层 window.fetch。
+        // **但不能一遇 401 就把整页切回登录框** —— 页面上同时有十几个请求在飞，
+        // 一个 401 就把用户正在编辑的表单、正在看的日志全清掉，比报错更糟
+        // （自检里也直接崩：`check_ui_dom` 故意打桩 401 的场景全被切走）。
+        // 所以只立一面「已过期」的横幅，由用户自己决定什么时候重新登录。
+        const sessionExpired = ref(false);
+        function reloginNow() {
+            sessionExpired.value = false;
+            loginErr.value = '登录已过期，请重新登录';
+            loggedIn.value = false;
+        }
+        (function () {
+            const _origFetch = window.fetch.bind(window);
+            window.fetch = async function (...args) {
+                const res = await _origFetch(...args);
+                // 登录接口自己的 401 是「密码错了」，由 doLogin 处理，不是会话过期
+                if (res.status === 401 && !String(args[0] || '').includes('/api/login')) {
+                    sessionExpired.value = true;
+                }
+                return res;
+            };
+        })();
         const tab = ref('rooms');
         const userRole = ref('');
         const mustResetPwd = ref(false);
@@ -11505,6 +11565,7 @@ createApp({
                 }
                 const data = await res.json();
                 loggedIn.value = true;
+                sessionExpired.value = false;   // 重新登录成功，摘掉过期横幅
                 userRole.value = data.role || '';
                 // 校准「今天」：日期默认值要用后端配置时区算出来的那天
                 syncServerTime();
@@ -14215,6 +14276,7 @@ createApp({
         return {showUpdateModal, updateChecking, updateError, updateData, checkUpdate, viewChangelog, showChangelog, changelogContent, renderMarkdown,
                 updateNotice, openUpdateNotice, ignoreUpdate, silentCheckUpdate,
                 loggedIn, loginUser, loginPass, loginErr, doLogin, doLogout, bootChecked,
+                sessionExpired, reloginNow,
                 tab, userRole,
                 showUserMenu, showChangePwd, changePwdOld, changePwdNew, changePwdConfirm, changePwdNewUser, changePwdMsg, changePwdOk, changingPwd,
                 // changePwdConfirm 之前漏了：v-model 绑定不到 ref，「再次输入新密码」

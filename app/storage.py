@@ -1014,7 +1014,11 @@ class StatsStore:
         """
         try:
             st = int(start_time or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            # OverflowError：`start_time` 来自 B站 payload 的 JSON，
+            # `1e400` / `Infinity` 会被 json.loads 读成 float('inf')，
+            # 而 `int(float('inf'))` 抛 OverflowError。漏掉它的后果是整条
+            # 大航海记录写不进去（统计少一条 + 显式报错），而不是「时间归一化失败」。
             return 0
         # 秒级时间戳在 2001–2286 年之间是 10**9 ~ 10**10；
         # 乘以 1000 之后必然 >= 10**11。用这个界线判断不会误伤。

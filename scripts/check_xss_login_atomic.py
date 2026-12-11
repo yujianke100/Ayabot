@@ -170,6 +170,18 @@ def main() -> int:
     ok("连续登录失败会触发登录限速", srv._login_limited(_fake_ip) is True)
     ok("登录失败不写业务限流桶", _fake_ip not in srv._RATE_LIMIT)
     ok("登录失败不写图片限流桶", _fake_ip not in srv._RATE_LIMIT_IMAGE)
+
+    # **成功登录不许把 IP 维度的失败计数清零**：否则攻击者手里有任意一个
+    # 能登录的账号，每撞 19 次登录一次重置 → 20 次/5 分钟的 IP 限速形同虚设。
+    srv._LOGIN_FAILS.clear()
+    for _ in range(srv._LOGIN_MAX_IP_FAILS):
+        srv._login_record_fail(_fake_ip, "victim")
+    srv._login_clear(_fake_ip, "burst")          # 模拟「另一个账号登录成功」
+    ok("成功登录不会零掉整个 IP 的失败计数",
+       srv._login_limited(_fake_ip) is True,
+       len(srv._LOGIN_FAILS.get(f"ip:{_fake_ip}", [])))
+    ok("但会零掉那个用户自己的计数",
+       f"user:burst" not in srv._LOGIN_FAILS)
     srv._LOGIN_FAILS.clear()
     server = uvicorn.Server(uvicorn.Config(srv.app, host="127.0.0.1", port=PORT,
                                           log_level="critical"))

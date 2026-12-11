@@ -418,6 +418,17 @@ async def start_bot_in_process(room_id: str) -> bool:
     # 解决这件事，同进程模式必须自己挂 handler。
     from app.logutil import ROOM_CTX, drop_tracked, install_tracked
     room_log_path = rooms_dir / "bot.log"
+    # **先把上一轮的 handler 摘干净，再截断**。
+    # `truncate_log_file` 是 `write_text`（mode 'w'，从偏移 0 覆盖），而
+    # `install_tracked` 内部才会 `drop_tracked`。顺序反了就有这么一段窗口：
+    # 截断已经把文件改短，上一轮 handler 手里还有没 flush 的日志，它一 close
+    # 就按**旧偏移**写回去 —— 结果就是 bot.log 里出现「行首被吃掉」的碎片
+    # （实测真实文件里出现过 `62 [DEBUG] ...` 这种行，前后时间还倒退了 4 分钟）。
+    # 日志是用户报「机器人莫名其妙关了」时唯一能拿到的现场，不能让它烂掉。
+    try:
+        drop_tracked(room_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("room %s drop previous log handler failed: %s", room_id, exc)
     try:
         truncate_log_file(room_log_path)   # 和子进程模式一样，先防无限增长
     except Exception as exc:  # noqa: BLE001
