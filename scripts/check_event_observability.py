@@ -131,6 +131,42 @@ def main() -> int:
        any(k == "warn" and "没有收到任何已知礼物事件" in m for k, m in cap.msgs),
        [m for k, m in cap.msgs])
 
+    # ── 2b. 未知礼物事件：必须看「最近还在出现吗」──
+    # `_unknown_gift_like` 是「见过哪些新名字」的诊断集合，Bot 侧从不清空。
+    # 只按非空判断 → 灰度期见过一次新协议名之后，这条 WARNING 每 10 分钟
+    # 重复一次（一天 144 条），真正的故障会被淹没。
+    print("[2b] 未知礼物事件的「最近还在发生吗」")
+    cap.msgs.clear()
+    robot._event_counts = {"SEND_GIFT": 3}
+    robot._unknown_gift_like = {"SEND_GIFT_V3"}
+    robot._last_unknown_gift_ts = time.time() - 7200      # 两小时前
+    robot._log_event_summary()
+    ok("两小时前的未知事件不再报 warning",
+       not any(k == "warn" and "未处理" in m for k, m in cap.msgs),
+       [m for k, m in cap.msgs][:2])
+    ok("但留下一条 info 说明是历史记录",
+       any(k == "info" and "历史上出现过未处理的礼物类事件" in m for k, m in cap.msgs),
+       [m for k, m in cap.msgs][:2])
+
+    cap.msgs.clear()
+    robot._event_counts = {"SEND_GIFT": 3}
+    robot._unknown_gift_like = {"SEND_GIFT_V3"}
+    robot._last_unknown_gift_ts = time.time() - 10        # 刚刚
+    robot._log_event_summary()
+    ok("最近的未知事件仍然 warning",
+       any(k == "warn" and "未处理" in m for k, m in cap.msgs),
+       [m for k, m in cap.msgs][:2])
+
+    # _bump_event_count 必须记下时间戳（否则上面的年龄永远拿不到）
+    robot._unknown_gift_like = set()
+    robot._last_unknown_gift_ts = 0.0
+    before = time.time()
+    asyncio.run(feed_all({"type": "SEND_GIFT_V4", "data": {}}))
+    ok("看到未知礼物事件会记下时刻",
+       robot._last_unknown_gift_ts >= before, robot._last_unknown_gift_ts)
+    ok("名字集合有上界（不会无界增长）", len(robot._unknown_gift_like) <= 64,
+       len(robot._unknown_gift_like))
+
     # ── 3. 心跳带计数 ──
     print("[3] 心跳字段")
     hb: dict = {}
@@ -227,6 +263,13 @@ def main() -> int:
     ok("汇总周期是 10 分钟", "ticks % 40 == 0" in BOT_SRC)
     ok("心跳字段含 event_types", '"event_types":' in BOT_SRC)
     ok("心跳字段含 unknown_gift_events", '"unknown_gift_events":' in BOT_SRC)
+    ok("心跳带「最近一次未知礼物事件」的年龄",
+       '"unknown_gift_age_seconds":' in BOT_SRC)
+    # 界面必须按年龄判断，不能只看名字非空（集合从不清空）
+    ok("房间列表按年龄判断未知事件",
+       "unknown_recent = bool(unknown_gift) and" in SRV_SRC)
+    ok("历史遗留的未知事件名不参与红条",
+       "if unknown_recent and not r.get(\"gift_issue\"):" in SRV_SRC)
     ok("pb 有体积上限", "MAX_PB_B64_LEN" in PB_SRC)
     ok("fixed64 有边界检查", "fixed64 field overruns buffer" in PB_SRC)
     ok("fixed32 有边界检查", "fixed32 field overruns buffer" in PB_SRC)

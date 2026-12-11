@@ -214,6 +214,15 @@ class LiveRobot:
         self._event_counts: dict[str, int] = {}
         # 疑似礼物类、但不在已知清单里的事件名（B站改协议时的信号）
         self._unknown_gift_like: set[str] = set()
+        #: 最后一次看到「不认识的礼物类事件」的时刻。
+        #:
+        #: **这个集合永远不清空**，所以只靠它的非空性会让房间卡片上的
+        #: 「礼物没能记上」红条挂到进程重启为止 —— 灰度期 B站 推过一次
+        #: 新协议名之后，统计明明完全正常，用户却一直看到红条
+        #: （这就是「统计坏了」的又一种形态）。
+        #: 和 `_dropped_no_uid` / `_last_bg_restart_ts` 同一个口径：
+        #: 累计值只用于显示名字，**要不要报警看「现在还在发生吗」**。
+        self._last_unknown_gift_ts = 0.0
         # 后台任务异常退出后自动重启的次数（进心跳，便于排查"机器人不说话"）
         self._bg_restarts = 0
         #: 最后一次重建后台任务的时刻。`_bg_restarts` 是累计值，只靠它
@@ -514,6 +523,13 @@ class LiveRobot:
                 getattr(self, "_event_counts", {}).items(),
                 key=lambda kv: kv[1], reverse=True)[:12]),
             "unknown_gift_events": sorted(getattr(self, "_unknown_gift_like", set())),
+            # 距离最后一次看到「不认识的礼物类事件」多少秒（-1 = 从没见过）。
+            # 界面只能靠它判断「现在还在发生吗」：名字集合从不清空，
+            # 光看非空会让红条挂到进程重启为止。
+            "unknown_gift_age_seconds": (
+                int(time.time() - self._last_unknown_gift_ts)
+                if getattr(self, "_last_unknown_gift_ts", 0) else -1
+            ),
             # 后台任务异常退出被自动重建的次数：非 0 说明曾经「活着但不说话」
             "bg_restarts": getattr(self, "_bg_restarts", 0),
             # 距离最后一次重建多少秒（-1 = 从没重建过）。界面按「最近还在重建吗」决定
@@ -2377,6 +2393,13 @@ class LiveRobot:
         if _looks_like_gift_event(base) and base not in KNOWN_GIFT_EVENTS:
             # 只记名字，不刷日志；汇总时一起打出来
             self._unknown_gift_like.add(base)
+            # 记下**什么时候**看到的：光有名字（永不清空）会让红条永远挂着。
+            self._last_unknown_gift_ts = time.time()
+            # 名字集合要有上界：B站 若推来一堆带随机后缀的 cmd，这里会无界增长。
+            # 保留最近一批足够排查（真正有用的信息是「有没有新名字」）。
+            if len(self._unknown_gift_like) > 64:
+                self._unknown_gift_like.clear()
+                self._unknown_gift_like.add(base)
 
     def _log_event_summary(self) -> None:
         """每 10 分钟打一条 INFO：收到了哪些事件，有没有不认识的礼物类事件。"""
@@ -2395,12 +2418,23 @@ class LiveRobot:
             gift_total,
         )
         if self._unknown_gift_like:
-            # 这条是「统计全是 0」最可能的解释之一，必须显眼
-            self.logger.warning(
-                "发现**未处理**的礼物类事件：%s —— 如果统计是 0，很可能 B站 换了这个"
-                "协议名/字段，请把这行和房间日志发给作者",
-                ", ".join(sorted(self._unknown_gift_like)),
-            )
+            # 这条是「统计全是 0」最可能的解释之一，必须显眼。
+            # **但只报「最近还在发生」的**：名字集合从不清空，一个月前见过一次
+            # 就会让这条 WARNING 每 10 分钟重复一次（一天 144 条），
+            # 用户翻日志时会被淹没，真正的问题反而看不到。
+            _u_age = (time.time() - getattr(self, "_last_unknown_gift_ts", 0.0)
+                      if getattr(self, "_last_unknown_gift_ts", 0.0) else -1)
+            if 0 <= _u_age < 900:
+                self.logger.warning(
+                    "发现**未处理**的礼物类事件：%s —— 如果统计是 0，很可能 B站 换了这个"
+                    "协议名/字段，请把这行和房间日志发给作者",
+                    ", ".join(sorted(self._unknown_gift_like)),
+                )
+            else:
+                self.logger.info(
+                    "历史上出现过未处理的礼物类事件：%s（最近一次 %d 秒前，现已不再出现）",
+                    ", ".join(sorted(self._unknown_gift_like)), int(_u_age),
+                )
         if gift_total == 0:
             self.logger.warning(
                 "近 10 分钟没有收到任何已知礼物事件（SEND_GIFT 等）。"

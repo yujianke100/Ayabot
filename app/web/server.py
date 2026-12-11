@@ -4747,7 +4747,14 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
             unknown_gift = []
         # 「收到礼物类事件但我不会处理」是协议变更最直接的证据，单独报出来。
         # 这种情况 gift_seen 可能是 0（根本没进解析），所以不能只看 seen。
-        if unknown_gift and not r.get("gift_issue"):
+        #
+        # **但必须看「最近还在出现吗」**：`_unknown_gift_like` 在 Bot 侧从不清空
+        # （它是「见过哪些新名字」的诊断集合），只看非空的话，灰度期见过一次
+        # 新协议名之后，统计完全正常、红条却挂到进程重启为止。
+        # 和 no_uid / decode 失败同一个口径：15 分钟内还出现才算「现在有问题」。
+        unknown_age = _safe_int(hb.get("unknown_gift_age_seconds"))
+        unknown_recent = bool(unknown_gift) and (unknown_age < 0 or unknown_age < 900)
+        if unknown_recent and not r.get("gift_issue"):
             r["gift_issue"] = {
                 "seen": seen, "recorded": recorded, "decode_failed": decode_fail,
                 "no_uid": no_uid, "no_uname": no_uname, "dup": dup,
@@ -4788,7 +4795,9 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
                 # `unknown_gift_events`（「B站 推出了我不认识的礼物类事件」的直接证据），
                 # 只有「仅仅出现未知事件」这一条支路会透出它；一旦同时有解码失败
                 # 或缺 uid，列表就被清空 —— 而那正是最需要它的时刻。
-                "unknown_events": [str(x) for x in unknown_gift],
+                # 只透出**最近还在出现**的名字：历史遗留的名字会误导排查方向。
+                "unknown_events": ([str(x) for x in unknown_gift]
+                                   if unknown_recent else []),
             }
         # 写统计失败（数据库被锁 / 磁盘满 / 目录只读）：礼物和上舰会**真的丢掉**，
         # 而心跳里一直有这个 `dropped_stats` 计数 —— 只是以前 WebUI 从来不读它。

@@ -244,6 +244,60 @@ def main() -> int:
         real_status = srv.room_status
         try:
             srv.room_status = lambda rid: "running"  # type: ignore[assignment]
+            print("[6b] 未知礼物事件：只在「最近还在出现」时才报红条")
+            # `_unknown_gift_like` 在 Bot 侧从不清空（「见过哪些新名字」的诊断集合）。
+            # 只按非空判断 → 灰度期见过一次新协议名之后，统计完全正常，
+            # 红条却挂到进程重启为止 —— 用户以为统计坏了。
+            write_json(room / "data" / "bot_status.json", {
+                "ts": int(time.time()), "phase": "running",
+                "gift_seen": 9, "gift_recorded": 9,
+                "dropped_no_uid": 0, "no_uid_age_seconds": -1,
+                "gift_dropped_decode": 0, "gift_decode_fail_age_seconds": -1,
+                "unknown_gift_events": ["SEND_GIFT_V3"],
+                # 两小时前见过 → 现在不该报
+                "unknown_gift_age_seconds": 7200,
+                "danmaku_connected": True, "danmaku_task_alive": True,
+            })
+            r_stale = rooms()
+            ok("历史遗留的未知事件不产生 gift_issue",
+               not r_stale.get("gift_issue"), r_stale.get("gift_issue"))
+            note_stale = str(r_stale.get("status_note") or "")
+            ok("卡片也不提「礼物没能记上」", "礼物没能记上" not in note_stale, note_stale)
+
+            write_json(room / "data" / "bot_status.json", {
+                "ts": int(time.time()), "phase": "running",
+                "gift_seen": 9, "gift_recorded": 9,
+                "dropped_no_uid": 0, "no_uid_age_seconds": -1,
+                "gift_dropped_decode": 0, "gift_decode_fail_age_seconds": -1,
+                "unknown_gift_events": ["SEND_GIFT_V3"],
+                "unknown_gift_age_seconds": 20,     # 20 秒前 → 现在就有问题
+                "danmaku_connected": True, "danmaku_task_alive": True,
+            })
+            r_recent = rooms()
+            issue_recent = r_recent.get("gift_issue") or {}
+            ok("正在出现的未知事件必须报", bool(issue_recent), r_recent.get("gift_issue"))
+            ok("名字透出给前端",
+               issue_recent.get("unknown_events") == ["SEND_GIFT_V3"],
+               issue_recent.get("unknown_events"))
+            note_recent = str(r_recent.get("status_note") or "")
+            ok("卡片写着「礼物没能记上」", "礼物没能记上" in note_recent, note_recent)
+
+            # 同时有「缺 uid」（真问题）时，历史遗留的名字不许混进 unknown_events
+            write_json(room / "data" / "bot_status.json", {
+                "ts": int(time.time()), "phase": "running",
+                "gift_seen": 0, "gift_recorded": 0,
+                "dropped_no_uid": 5, "no_uid_age_seconds": 10,
+                "gift_dropped_decode": 0, "gift_decode_fail_age_seconds": -1,
+                "unknown_gift_events": ["SEND_GIFT_V3"],
+                "unknown_gift_age_seconds": 7200,
+                "danmaku_connected": True, "danmaku_task_alive": True,
+            })
+            r_mix = rooms()
+            issue_mix = r_mix.get("gift_issue") or {}
+            ok("真的缺 uid 时仍然报", bool(issue_mix), r_mix.get("gift_issue"))
+            ok("但历史名称不混进来",
+               issue_mix.get("unknown_events") == [], issue_mix.get("unknown_events"))
+
             # 缺 uid（匿名连接/凭证失效）→ gift_issue
             write_json(room / "data" / "bot_status.json", {
                 "ts": int(time.time()), "phase": "running",
