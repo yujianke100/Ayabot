@@ -46,6 +46,7 @@ import io
 import json
 import hashlib
 import re
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -123,8 +124,32 @@ def _safe_int(val, default: int = 0) -> int:
         return default
 
 
+#: 录播时间基准的合理区间。低于 2010 的一律当成「录制器没拿到真实起始时间」——
+#: 录播姬 2017 年才有，B站 弹幕录制更没有 2010 年以前的数据。
+#: 上界留两天余量给「时区/时钟快了一点」的录制机。
+MIN_RECORD_TS = 1262304000          # 2010-01-01 00:00:00 UTC
+MAX_RECORD_TS_SKEW = 2 * 86400
+
+
+def _plausible_ts(ts: int) -> bool:
+    """这个时间戳像一个**真实的录播时间**吗。"""
+    now = int(time.time())
+    return MIN_RECORD_TS <= ts <= now + MAX_RECORD_TS_SKEW
+
+
 def _parse_iso_ts(text: str) -> int | None:
-    """把 ISO8601 时间串转成时间戳（支持 +08:00 与 Z）。"""
+    """把 ISO8601 时间串转成时间戳（支持 +08:00 与 Z）。解析不了返回 None。
+
+    **Windows 上 naive datetime 的 `.timestamp()` 会抛 OSError**：
+    `datetime(1970,1,1).timestamp()` 在本机时区（UTC+8）算出来是负数，
+    而 Windows 的 `mktime` 不支持 1970 以前的时间 →
+    `OSError: [Errno 22] Invalid argument`。只 catch ValueError 会漏掉它，
+    而 `1970-01-01T00:00:00` 恰恰是「录制器没拿到真实起始时间」最常见的零值。
+
+    这里**只负责解析**，不做合理性判断 —— 「时间不合理」要由调用方统一报
+    「这份 XML 的录制起始时间是 1970-01-01（来源：…），不像真实录制时间」，
+    而不是含糊地说「没有录制起始时间」。
+    """
     text = (text or "").strip()
     if not text:
         return None
@@ -132,13 +157,13 @@ def _parse_iso_ts(text: str) -> int | None:
         text = text[:-1] + "+00:00"
     try:
         return int(datetime.fromisoformat(text).timestamp())
-    except ValueError:
+    except (ValueError, OSError, OverflowError):
         pass
     m = _ISO_RE.match(text)
     if m:
         try:
             return int(datetime(*(int(g) for g in m.groups())).timestamp())
-        except ValueError:
+        except (ValueError, OSError, OverflowError):
             return None
     return None
 
@@ -171,6 +196,14 @@ def _load_json_attr(raw: str | None) -> dict | None:
         data = obj.get("data")
         return data if isinstance(data, dict) else obj
     return None
+
+
+def _fmt_ts(ts) -> str:
+    """把时间戳格式化成人话；坏值不许再抛异常（报错路径里不能再出错）。"""
+    try:
+        return datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return f"{ts!r}（无法显示）"
 
 
 def parse_danmaku_xml(data: bytes, filename: str = "") -> ParseResult:
@@ -255,11 +288,13 @@ def parse_danmaku_xml(data: bytes, filename: str = "") -> ParseResult:
     base = None
     if meta_record_start:
         base = _parse_iso_ts(meta_record_start)
-        if base:
+        # `is not None` 而不是真值判断：base=0（1970-01-01T00:00:00Z）也要记下来源，
+        # 否则「时间不合理」的报错里写「来源：未知」，用户不知道怎么自查。
+        if base is not None:
             res.base_source = "metadata.record_start_time"
     if base is None and info_start:
         base = _parse_iso_ts(info_start)
-        if base:
+        if base is not None:
             res.base_source = "BililiveRecorderRecordInfo.start_time"
     if base is None and derived_base:
         base = derived_base
@@ -277,11 +312,38 @@ def parse_danmaku_xml(data: bytes, filename: str = "") -> ParseResult:
             "这份 XML 没有录制起始时间（<metadata> 和 <d p> 里都没有可靠时间戳），"
             "无法确定是哪一天的数据，不能导入。")
 
+    # 时间基准离谱时**必须拒收**，不能「导入成功」然后数据落进 1970/2199：
+    # 用户在日期选择器里按真实日期查，永远查不到这批数据，而界面告诉他成功了。
+    if not _plausible_ts(int(base)):
+        raise DanmakuXmlError(
+            f"这份 XML 的录制起始时间是 {_fmt_ts(base)}"
+            f"（来源：{res.base_source or '未知'}），不像真实录制时间。"
+            f"请确认文件是否完整、录制软件有没有拿到正确的时间；"
+            f"如果时间确实没问题，说明文件被改过时间戳，无法导入。")
+
     res.base_ts = base
+    dropped_bad_ts = 0
     for rec, rel in zip(res.gifts, gift_rels):
-        rec.ts = int(base + rel)
+        ts = int(base + rel)
+        if not _plausible_ts(ts):
+            dropped_bad_ts += 1
+            rec.ts = 0
+        else:
+            rec.ts = ts
     for rec, rel in zip(res.guards, guard_rels):
-        rec.ts = int(base + rel)
+        ts = int(base + rel)
+        if not _plausible_ts(ts):
+            dropped_bad_ts += 1
+            rec.ts = 0
+        else:
+            rec.ts = ts
+    if dropped_bad_ts:
+        # 单条事件的相对时间坏掉（例如 ts="1e9"）：只丢那几条，整份照常导入
+        res.gifts = [r for r in res.gifts if r.ts > 0]
+        res.guards = [r for r in res.guards if r.ts > 0]
+        res.dropped_bad += dropped_bad_ts
+        res.warnings.append(
+            f"有 {dropped_bad_ts} 条事件的时间戳落在合理范围之外，已跳过（可能是文件损坏）。")
     stamps = [r.ts for r in res.gifts] + [r.ts for r in res.guards]
     if stamps:
         res.start_ts, res.end_ts = min(stamps), max(stamps)
@@ -524,6 +586,7 @@ def build_plan(
         "chat": parsed.chat_count,
         "sc": parsed.sc_count,
         "dropped_no_uid": parsed.dropped_no_uid,
+        "dropped_bad": parsed.dropped_bad,
         "has_raw": parsed.has_raw,
         "base_source": parsed.base_source,
         "start_ts": parsed.start_ts,

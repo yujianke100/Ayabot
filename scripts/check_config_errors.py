@@ -120,6 +120,28 @@ def main() -> int:
     raw = yaml.safe_load(yaml.dump(base)); raw.pop("room_display_id")
     expect_error("缺 room_display_id", raw, ("缺少必填项", "room_display_id"))
 
+    print("[2b] `.inf` / `1.0e400`：int(inf) 抛的是 OverflowError，兜底必须接住")
+    # Python 的 yaml 把 `.inf` / `1.0e400` 读成 float('inf')，而
+    # `int(float('inf'))` 抛 **OverflowError** —— 它既不继承 ValueError 也不继承
+    # TypeError，所以字段级校验和 `load_config` 的兜底**两处都抓不到**，
+    # 裸 OverflowError 直接逃到 `main.py`（它只认 ConfigError）→ 一整段 traceback，
+    # 用户看到「cannot convert float infinity to integer」，不知道是哪一行。
+    for dotted in ("rate_limit.send_interval_seconds", "rate_limit.max_queue_size",
+                   "features.gift_retention_days", "web_ui.port"):
+        expect_error(f"{dotted} = inf", mutate(dotted, float("inf")),
+                     (dotted.split(".")[-1], "inf"))
+    # 结构化断言：兜底的 except 元组里必须同时有 OverflowError（防重构删掉）
+    _cfg_src = (Path(__file__).resolve().parent.parent / "app" / "config.py"
+                ).read_text(encoding="utf-8")
+    _code = "\n".join(ln for ln in _cfg_src.splitlines()
+                      if not ln.strip().startswith("#"))
+    ok("load_config 兜底 except 认 OverflowError",
+       "except (KeyError, ValueError, TypeError, AttributeError,\n            OverflowError, RecursionError)"
+       in _code or "OverflowError, RecursionError" in _code)
+    ok("字段级校验也认 OverflowError",
+       _code.count("except (TypeError, ValueError, OverflowError)") >= 5,
+       _code.count("except (TypeError, ValueError, OverflowError)"))
+
     print("[3] 端口范围")
     expect_error("端口 70000", mutate("web_ui.port", 70000), ("web_ui.port", "1–65535", "70000"))
     expect_error("端口 0", mutate("web_ui.port", 0), ("web_ui.port", "1–65535"))

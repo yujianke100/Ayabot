@@ -269,7 +269,7 @@ def _validate_config_values(p: Path, raw: dict) -> None:
             raise ConfigError(p, f"缺少必填项 `{key}`（{label}）")
         try:
             int(raw[key])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ConfigError(
                 p, f"`{key}`（{label}）必须是数字，当前是 {raw[key]!r}") from None
 
@@ -279,7 +279,7 @@ def _validate_config_values(p: Path, raw: dict) -> None:
             continue
         try:
             int(val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ConfigError(
                 p, f"`{dotted}`（{label}）必须是整数，当前是 {val!r}") from None
 
@@ -288,7 +288,7 @@ def _validate_config_values(p: Path, raw: dict) -> None:
     if exists and port not in (None, ""):
         try:
             pv = int(port)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ConfigError(p, f"`web_ui.port` 必须是整数，当前是 {port!r}") from None
         if not (1 <= pv <= 65535):
             raise ConfigError(p, f"`web_ui.port` 必须在 1–65535 之间，当前是 {pv}")
@@ -298,7 +298,7 @@ def _validate_config_values(p: Path, raw: dict) -> None:
     if exists and st not in (None, ""):
         try:
             stv = int(st)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ConfigError(p, f"`web_ui.session_timeout` 必须是整数秒，当前是 {st!r}") from None
         if stv < 60:
             raise ConfigError(
@@ -317,7 +317,7 @@ def _validate_config_values(p: Path, raw: dict) -> None:
     if exists and pi not in (None, ""):
         try:
             piv = float(pi)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             piv = None  # 类型错误上面已经报过
         if piv is not None and not (1 <= piv <= 86400):
             raise ConfigError(
@@ -464,7 +464,8 @@ def load_config(path: str = "config.yaml") -> AppConfig:
         raise
     except FileNotFoundError:
         raise
-    except (KeyError, ValueError, TypeError, AttributeError) as exc:
+    except (KeyError, ValueError, TypeError, AttributeError,
+            OverflowError, RecursionError) as exc:
         # 兜底：`_validate_config_values` 没覆盖到的字段类型错误。
         # KeyError 的 str() 自带引号，去掉更像人话。
         # **必须包含 AttributeError**：某个子段（features.keyword_reply 等）

@@ -153,6 +153,61 @@ def main() -> int:
         c.close()
         ok("65MB 被 413 拒绝", "413" in head, head)
 
+        print("[4] 录制起始时间离谱时必须拒收，不能写进 1970/2199 的月份")
+        # 用户视角：「导入成功 1200 条」但日期选择器里按真实日期查，一条都没有 ——
+        # 因为时间基准是 1970-01-01（录制器没拿到真实起始时间时的零值）。
+        # 另外 Windows 上 `datetime(1970,1,1).timestamp()`（naive → 本地 UTC+8 →
+        # 负时间戳）抛的是 **OSError**，只 catch ValueError 会漏 → 500。
+        from app.danmaku_xml import (DanmakuXmlError, MIN_RECORD_TS,  # noqa: PLC0415
+                                     build_plan, parse_danmaku_xml)
+
+        GIFTS = ('\n  <gift ts="10.0" uid="111" user="甲" giftname="辣条" giftcount="1" />'
+                 '\n  <gift ts="20.0" uid="222" user="乙" giftname="小花花" giftcount="2" />')
+
+        def mk(start: str | None) -> bytes:
+            info = (f'<BililiveRecorderRecordInfo start_time="{start}" />'
+                    if start is not None else "")
+            return (f'<?xml version="1.0" encoding="utf-8"?>\n<i>\n{info}\n'
+                    f'{GIFTS}\n</i>').encode("utf-8")
+
+        def rejects(label: str, start: str | None) -> None:
+            try:
+                parse_danmaku_xml(mk(start), "t.xml")
+            except DanmakuXmlError as exc:
+                ok(label, True, str(exc)[:70])
+            except Exception as exc:  # noqa: BLE001
+                ok(label, False, f"漏出 {type(exc).__name__}: {exc}")
+            else:
+                ok(label, False, "居然接受了（数据会落进错误月份）")
+
+        rejects("1970-01-01T00:00:00（零值，naive 会抛 OSError）", "1970-01-01T00:00:00")
+        rejects("1970-01-01T00:00:00Z（零值，UTC）", "1970-01-01T00:00:00Z")
+        rejects("2199-01-01T00:00:00（未来）", "2199-01-01T00:00:00")
+        rejects("9999-12-31T23:59:59（越界）", "9999-12-31T23:59:59")
+
+        # 正常时间必须照常导入，且单条坏相对时间只丢那一条
+        parsed = parse_danmaku_xml(mk("2026-11-21T20:00:00+08:00"), "t.xml")
+        ok("正常时间仍然导入", len(parsed.gifts) == 2, len(parsed.gifts))
+        ok("月份落在 2026-11",
+           {build_plan(parsed, {}, "xml:t.xml", tz=None).gifts[0][0].month} == {"2026-11"})
+
+        parsed2 = parse_danmaku_xml(
+            mk("2026-11-21T20:00:00+08:00").replace(b'ts="20.0"', b'ts="1e9"'), "t.xml")
+        ok("相对时间离谱的那条被丢掉、剩下的照常",
+           len(parsed2.gifts) == 1 and parsed2.dropped_bad >= 1,
+           f"gifts={len(parsed2.gifts)} dropped_bad={parsed2.dropped_bad}")
+        ok("并在 warnings 里说明", any("合理范围" in w for w in parsed2.warnings),
+           parsed2.warnings[:1])
+
+        ok("MIN_RECORD_TS 是 2010-01-01", MIN_RECORD_TS == 1262304000, MIN_RECORD_TS)
+        _dm_src = (ROOT / "app" / "danmaku_xml.py").read_text(encoding="utf-8")
+        _dm_code = "\n".join(ln for ln in _dm_src.splitlines()
+                             if not ln.strip().startswith("#"))
+        ok("_parse_iso_ts 认 OSError（Windows naive timestamp 会抛它）",
+           "except (ValueError, OSError, OverflowError)" in _dm_code)
+        ok("date 基准有合理性检查", "def _plausible_ts(" in _dm_code
+           and "_plausible_ts(int(base))" in _dm_code)
+
         server.should_exit = True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
