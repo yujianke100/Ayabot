@@ -83,13 +83,45 @@ def month_str(ts: int | float | None = None) -> str:
     return datetime.fromtimestamp(int(ts), get_tz()).strftime("%Y-%m")
 
 
+class BadDateError(ValueError):
+    """日期字符串不合法（格式不对 / 不存在的日期 / 超出可表示范围）。
+
+    **单独一个类型是为了让 WebUI 能统一转 400**：以前 `day_range` 直接抛
+    `ValueError` / `OverflowError`，只有少数几个端点自己 catch 了 ValueError，
+    其余一律冒到容器层变成 500 —— 用户在手改 URL / 日期框留着旧值 / 选了
+    一个很远的年份时，看到的是 `{"error":"time data 'abc' does not match
+    format '%Y-%m-%d'"}`（英文）或者干脆一片空白。
+
+    实测（模糊测试，38 条 GET 路由 × 20 种敌意值）：`/api/danmaku_log`、
+    `/api/rooms/{id}/danmaku/export`、`/api/rooms/{id}/export_all`、
+    `/api/rooms/{id}/guards`、`/api/rooms/{id}/ranking` 都会 500。
+    """
+
+
 def day_range(date_str: str) -> tuple[int, int]:
-    """`YYYY-MM-DD`（按配置时区解释）→ 当天的 [起, 止] 时间戳，闭区间。"""
-    d = datetime.strptime(date_str.strip()[:10], "%Y-%m-%d")
-    tz = get_tz()
-    start = d.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=tz)
-    end = start + timedelta(days=1) - timedelta(seconds=1)
-    return int(start.timestamp()), int(end.timestamp())
+    """`YYYY-MM-DD`（按配置时区解释）→ 当天的 [起, 止] 时间戳，闭区间。
+
+    非法日期一律抛 `BadDateError`（`ValueError` 的子类，老的
+    `except ValueError` 仍然有效），绝不把 `OverflowError` 漏出去。
+    """
+    try:
+        d = datetime.strptime(str(date_str).strip()[:10], "%Y-%m-%d")
+        tz = get_tz()
+        start = d.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=tz)
+    except (ValueError, TypeError) as exc:
+        raise BadDateError(f"日期 {date_str!r} 不合法，应为 YYYY-MM-DD") from exc
+    try:
+        end = start + timedelta(days=1) - timedelta(seconds=1)
+    except OverflowError:
+        # `9999-12-31` 是 datetime 能表示的最后一天：再 +1 天就溢出。
+        # 用户选一个很远的年份（日期控件拖到头 / 手输 9999）能真实撞上，
+        # 报 "date value out of range" 完全没意义 —— 当天结束就是
+        # 9999-12-31 23:59:59，用秒偏移算出来即可。
+        end = start + timedelta(seconds=86399)
+    try:
+        return int(start.timestamp()), int(end.timestamp())
+    except (OverflowError, OSError) as exc:
+        raise BadDateError(f"日期 {date_str!r} 超出可表示范围") from exc
 
 
 def day_start_ts(dt: datetime | None = None) -> int:

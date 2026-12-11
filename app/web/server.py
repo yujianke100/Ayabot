@@ -15,6 +15,7 @@ import asyncio
 import copy
 import datetime
 import hashlib
+import inspect
 import ipaddress
 import urllib.parse
 import json
@@ -421,6 +422,36 @@ def _room_data_file(room_id: str, name: str) -> Path:
         return _base() / "rooms" / room_id / "data" / name
 
 
+def _json_safe(value, _depth: int = 0):
+    """把 JSON 值里的**非有限浮点**（`Infinity` / `-Infinity` / `NaN`）换成 0。
+
+    为什么必须在**读**的时候就修：Starlette 的 `JSONResponse` 用
+    `json.dumps(..., allow_nan=False)` 序列化，响应里只要有一个
+    `Infinity`/`NaN` 就抛
+    `ValueError: Out of range float values are not JSON compliant` → 整个接口 500。
+    而 `json.loads` **接受** 这三个字面量（JSON 扩展），所以一份被手改过、
+    被旧版本写过、或半截写入后被补全的心跳文件，就能把 `/api/rooms`
+    打成 500 —— 用户看到的是「后台打不开」。
+
+    实测（真 uvicorn）：`bot_status.json` 写成 `{"ts": 1, "phase": Infinity}`
+    时 `/api/rooms` 直接 500，哪怕 `phase` 只是用来做字符串比较。
+
+    `_depth` 只是防御环状结构（JSON 里不会有，但 dict 可能被外部塞进来）。
+    """
+    if _depth > 8:
+        return value
+    if isinstance(value, float):
+        # `value != value` 是 NaN 的判定；`isinf` 处理正负无穷
+        if value != value or value in (float("inf"), float("-inf")):
+            return 0
+        return value
+    if isinstance(value, dict):
+        return {k: _json_safe(v, _depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v, _depth + 1) for v in value]
+    return value
+
+
 def _read_room_json(room_id: str, name: str) -> dict:
     """读房间状态文件；主路径不存在时退回默认的 `rooms/<id>/data/`。
 
@@ -428,6 +459,10 @@ def _read_room_json(room_id: str, name: str) -> dict:
     机器人会把原因写到 `rooms/<id>/data/bot_error.json`，
     但 `_room_data_file()` 走的是「配置文件里的 sqlite_path 目录」——
     配置本身半好半坏时两者可能不是同一个目录，用户就看不到原因了。
+
+    返回值统一过 `_json_safe`：这几个文件是**磁盘上的 JSON**，被手改、
+    被旧版本写过、被外部工具补全都很正常，里面的 `Infinity`/`NaN`
+    会让接口在序列化响应时 500（见 `_json_safe` 的说明）。
     """
     for path in (_room_data_file(room_id, name),
                  _base() / "rooms" / room_id / "data" / name):
@@ -435,7 +470,7 @@ def _read_room_json(room_id: str, name: str) -> dict:
             if path.exists():
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    return data
+                    return _json_safe(data)
         except Exception:  # noqa: BLE001
             continue
     return {}
@@ -638,6 +673,128 @@ async def _handle_db_error(request: Request, exc: sqlite3.DatabaseError):
         {"error": _db_error_hint(exc), "hint": "db_error"}, status_code=500)
 
 
+@app.exception_handler(tzutil.BadDateError)
+async def _handle_bad_date(request: Request, exc: tzutil.BadDateError):
+    """日期参数不合法 → 400（不是 500）。
+
+    这些接口全都接收 `YYYY-MM-DD` 字符串，而字符串来自 URL —— 用户手改、
+    书签里留着旧值、日期控件给出很远的年份，都能送进非法值。以前只有
+    `ranking` 自己 catch 了 ValueError，其余一律 500 + 一句英文：
+    `time data 'abc' does not match format '%Y-%m-%d'` /
+    `date value out of range`（后者来自 `9999-12-31` 加 1 天溢出）。
+
+    在**一处**兜住，以后新加的日期接口就不用再记着写 except。
+    """
+    logger.info("日期参数不合法：%s %s -> %s", request.method, request.url.path, exc)
+    return JSONResponse(
+        {"error": str(exc), "hint": "bad_date"}, status_code=400)
+
+
+async def _json_object(request: Request) -> tuple[dict, JSONResponse | None]:
+    """读请求体并要求**顶层是 JSON 对象**。返回 `(body, 错误响应)`。
+
+    `try: body = await request.json() except: return 400` 只挡住了「解析失败」，
+    挡不住「解析成功但不是对象」—— `json.loads("[1,2,3]")` / `"hello"` / `null` /
+    `123` 都成功，然后 `body.get(...)` 抛 `AttributeError: 'list' object has no
+    attribute 'get'`，**在 try 之外** → 500 Internal Server Error。
+
+    实测（写接口模糊测试，38 个写接口 × 21 种请求体）：**17 个接口**
+    （`/api/templates`、`/api/admin/users`、`/api/bili_accounts*`、`/api/rooms`、
+    `/api/general_config`、`/api/llm_config*`、`/api/user/password`、
+    `/api/users/*`、`/api/delete_old`、`/api/external/api_domain` …）
+    在请求体是数组/字符串/null/数字时全部回 500。
+
+    还有一个更隐蔽的：**深度嵌套**的 JSON 让 `json.loads` 抛 `RecursionError`。
+    它虽然是 `RuntimeError` 子类、能被 `except Exception` 接住变 400，
+    但解析发生在 `body.get` 之前还是之后决定了它是 400 还是 500 ——
+    统一走这里之后一律 400。
+
+    错误响应带 `ok: False`：有些端点的前端只看 `data.ok`，
+    只回 `{"error": ...}` 会被当成成功（历史 bug，见 `/api/rooms/{id}/config`）。
+    """
+    try:
+        body = await request.json()
+    except RecursionError:
+        return {}, JSONResponse(
+            {"ok": False, "error": "请求体嵌套太深，无法解析"}, status_code=400)
+    except Exception:  # noqa: BLE001
+        return {}, JSONResponse(
+            {"ok": False, "error": "请求体不是合法的 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return {}, JSONResponse(
+            {"ok": False,
+             "error": f"请求体必须是 JSON 对象（收到 {type(body).__name__}）"},
+            status_code=400)
+    return body, None
+
+
+def _sfield(body: dict, key: str, default: str = "") -> str:
+    """取**字符串**字段：不是字符串就退回默认值，绝不让调用方 `.strip()` 抛异常。
+
+    实测（写接口模糊测试）：`{"username": ["x"]}` / `null` / `true` 打到
+    `POST /api/users/update`、`POST /api/admin/users` 上都是
+    `AttributeError: 'list' object has no attribute 'strip'` → 500。
+    数字当字符串是安全的（`str(123)`），布尔不当（`true` 不是用户名）。
+    """
+    v = body.get(key, default)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return default
+    if isinstance(v, (int, float)):
+        return str(v)
+    return default
+
+
+def _listfield(body: dict, key: str) -> list[str]:
+    """取**列表**字段（房间号列表）：接受数组，也接受逗号/空格分隔的字符串。
+
+    以前直接把 `body.get("allowed_rooms")` 存进 users.json ——
+    传个 dict 进去，`set(allowed or [])` 会拿它的**键**当房间号；
+    传个字符串进去，`set("1946287911")` 会把每个字符都当成一个房间号
+    （授权一个都不生效，还多出 7 个不存在的房间）。
+
+    只接受数组又走到另一个极端：手写接口/老版本前端传
+    `"allowed_rooms": "1946287911,1946287912"` 会被**静默**当成「没有任何房间」，
+    用户保存完看到「授权房间：无」，只能怀疑保存功能坏了。字符串按分隔符拆开。
+    """
+    v = body.get(key)
+    if v is None:
+        return []
+    if isinstance(v, str):
+        parts = re.split(r"[,;，；\s]+", v.strip())
+        return [p for p in parts if p]
+    if not isinstance(v, (list, tuple, set)):
+        # dict / bool / 数字：意图不明，宁可不授权也不要授权错房间，
+        # 但要留一条日志 —— 静默清空权限是最难查的一类「保存了没效果」。
+        logger.warning("%s 的类型是 %s，按「不授权任何房间」处理（收到 %r）",
+                       key, type(v).__name__, v)
+        return []
+    out: list[str] = []
+    for x in v:
+        if isinstance(x, bool):
+            continue
+        if isinstance(x, (str, int)):
+            text = str(x).strip()
+            if text:
+                out.append(text)
+    return out
+
+
+def _error_response(exc: BaseException, prefix: str = "") -> JSONResponse:
+    """把端点 `except` 里的异常翻译成 (状态码, 文案)。
+
+    **日期不合法必须是 400**，不能是 500：那是用户传错了参数，不是服务器坏了。
+    以前各端点的 `except Exception` 一律 `status_code=500` —— 于是即便
+    `tzutil.BadDateError` 有全局处理器，也永远走不到（异常先被这里接住了），
+    用户看到的是 500 + 一句「日期 'abc' 不合法」。实测模糊测试里
+    `/api/room/{id}/guards` 等 3 个接口就是这么红的。
+    """
+    if isinstance(exc, tzutil.BadDateError):
+        return JSONResponse({"error": str(exc), "hint": "bad_date"}, status_code=400)
+    return JSONResponse({"error": _err_text(exc, prefix)}, status_code=500)
+
+
 def _err_text(exc: BaseException, prefix: str = "") -> str:
     """各接口 `except` 里拼错误文案的统一入口。
 
@@ -657,7 +814,8 @@ def _err_text(exc: BaseException, prefix: str = "") -> str:
 # ══════════════════════════════════════════════════════════════════
 
 _SESSIONS: dict[str, tuple[float, str, str, list]] = {}  # token -> (expiry, username, role, allowed_rooms)
-_RATE_LIMIT: dict[str, list[float]] = {}  # ip -> [timestamps]
+# `_RATE_LIMIT` 在下面「限流」那一段定义（带分桶说明）。这里**不要**再贴一份：
+# 同名赋值会把前面那次静默覆盖掉，读代码的人改了这一份会发现「怎么改都没效果」。
 _AUTH_CONFIG_PATH: str = "data/users.json"
 
 
@@ -1120,16 +1278,52 @@ _USER_GLOBAL_MUTATIONS: frozenset[str] = frozenset({
 })
 
 
-def _rate_limited(ip: str) -> bool:
+#: 全局请求限流：**按用途分桶**。
+#:
+#: 以前所有非静态路径共用一个「每 IP 每分钟 60 次」的桶 —— 而 exe 模式下
+#: **所有请求都来自 127.0.0.1**（同一个人、同一个桶）。实测：
+#:   打开房间排行榜 → 前 50 名各一个头像 = 50 次 `/api/proxy_image`
+#:   → 再加十几次正常请求 → 第 61 次拿到 429 `{"error":"rate limited"}`
+#:   → 用户点「保存」看到一句英文报错，一分钟内什么都干不了。
+#:
+#: 图片代理有自己的保护（域名白名单、磁盘缓存、飞行中请求合并、并发信号量、
+#: 边读边限长、上游 429 重试），不该占用「业务接口」的额度。
+#: 给它单独一个宽松的桶：一屏排行榜 50 个头像 + 礼物图标也够用，
+#: 但仍然不是无上限。
+_RATE_LIMIT: dict[str, list[float]] = {}
+_RATE_LIMIT_IMAGE: dict[str, list[float]] = {}
+_RATE_WINDOW = 60.0
+_RATE_MAX = 60
+_RATE_MAX_IMAGE = 240
+
+
+def _bucket_limited(bucket: dict[str, list[float]], ip: str, cap: int) -> bool:
+    """固定窗口限流：`ip` 在 `_RATE_WINDOW` 秒内第 cap+1 次 → True。"""
     now = time.time()
-    if ip not in _RATE_LIMIT:
-        _RATE_LIMIT[ip] = []
-    # Clean old entries (>60s)
-    _RATE_LIMIT[ip] = [t for t in _RATE_LIMIT[ip] if now - t < 60]
-    if len(_RATE_LIMIT[ip]) >= 60:  # max 60 req/min per IP
+    if ip not in bucket:
+        bucket[ip] = []
+    keep = [t for t in bucket[ip] if now - t < _RATE_WINDOW]
+    bucket[ip] = keep
+    if len(keep) >= cap:
         return True
-    _RATE_LIMIT[ip].append(now)
+    bucket[ip].append(now)
     return False
+
+
+def _rate_limited(ip: str) -> bool:
+    """**业务接口**的限流（每 IP 每分钟 60 次）。
+
+    签名必须保持「一个位置参数」：十几个自检脚本把它打桩成
+    `lambda ip: False`，多一个参数就会让它们全打在 `/api/proxy_image` 上 500
+    （实测 `check_all_routes` 就是这么红的）。图片用下面那个独立的函数。
+    """
+    return _bucket_limited(_RATE_LIMIT, ip, _RATE_MAX)
+
+
+def _image_rate_limited(ip: str) -> bool:
+    """图片代理的独立桶（每 IP 每分钟 240 次）。"""
+    return _bucket_limited(_RATE_LIMIT_IMAGE, ip, _RATE_MAX_IMAGE)
+
 
 
 #: 单个请求体上限（弹幕 XML 导入路径单独放行到导入模块自己的上限）
@@ -1200,12 +1394,20 @@ def _purge_stale_state() -> dict[str, int]:
             purged["login_fails"] += 1
 
     for ip in list(_RATE_LIMIT):
-        times = [t for t in _RATE_LIMIT.get(ip, []) if now - t < 60]
+        times = [t for t in _RATE_LIMIT.get(ip, []) if now - t < _RATE_WINDOW]
         if times:
             _RATE_LIMIT[ip] = times
         else:
             _RATE_LIMIT.pop(ip, None)
             purged["rate_limit_ips"] += 1
+
+    # 图片桶也要清，否则「扫一遍图片代理」会在内存里留下同样多的空条目。
+    for ip in list(_RATE_LIMIT_IMAGE):
+        times = [t for t in _RATE_LIMIT_IMAGE.get(ip, []) if now - t < _RATE_WINDOW]
+        if times:
+            _RATE_LIMIT_IMAGE[ip] = times
+        else:
+            _RATE_LIMIT_IMAGE.pop(ip, None)
 
     for token in list(_SESSIONS):
         entry = _SESSIONS.get(token)
@@ -1364,6 +1566,10 @@ def _day_bounds(date_from: str = "", date_to: str = "") -> tuple[int | None, int
     return lo, hi
 
 
+#: 多选日期的上限（防止一长串 dates= 参数生成几千个 SQL OR 子句）。
+_MAX_DATE_SELECTIONS = 400
+
+
 def _parse_dates_param(dates: str) -> list[tuple[int, int]] | None:
     """`dates=2026-06-01,2026-06-05` → 若干 ts 闭区间（None = 没指定）。
 
@@ -1374,6 +1580,12 @@ def _parse_dates_param(dates: str) -> list[tuple[int, int]] | None:
     items = [x.strip() for x in str(dates or "").split(",") if x.strip()]
     if not items:
         return None
+    # 上限：每个日期都会变成一个 `ts BETWEEN` 区间（不连续的选择不会合并），
+    # 一个几千项的 URL 能生成几千个 OR 子句 —— SQLite 会拒绝或退化成全表扫。
+    # 正常人最多勾一个月的日期，给 400 项足够宽。
+    if len(items) > _MAX_DATE_SELECTIONS:
+        raise tzutil.BadDateError(
+            f"一次最多选择 {_MAX_DATE_SELECTIONS} 个日期（收到 {len(items)} 个）")
     return _dates_to_ranges(items)
 
 
@@ -1534,8 +1746,12 @@ async def _startup():
     # 图片缓存也必须定期清：以前只在 init_app 里清一次，exe 用户开几周不重启，
     # 缓存目录只涨不清（一场热门直播能缓存上千张头像）。
     register_periodic_task(_clean_expired_cache, "image-cache")
-    # 自动启动所有已配置的房间（Docker 部署时自动拉起）
-    _spawn_vital("auto_start", _auto_start_rooms)
+    # 自动启动所有已配置的房间（Docker 部署时自动拉起）。
+    # **one-shot**：它跑完就正常返回。不加标记的话 `_vital_guard_loop` 会把它
+    # 当成「意外结束的长命任务」每 30 秒重建一次 —— 日志里会无限刷
+    # 「auto-start: N rooms auto-started」，在测试/预览环境里
+    # （`AYABOT_NO_AUTOSTART=1` 立刻返回）更会变成 30 秒一次的循环。
+    _spawn_vital("auto_start", _auto_start_rooms, oneshot=True)
     # 房间守护：崩溃/假死自动恢复
     _spawn_vital("supervise", _supervise_loop)
     # 监管「监管者」：上面这个守护循环一旦意外结束，全房间的自动恢复就没了
@@ -1547,21 +1763,47 @@ async def _startup():
 #: 点一下重启又好了」—— 那正是没人在监管的状态。
 _VITAL_TASKS: dict[str, "asyncio.Task"] = {}
 _VITAL_FACTORIES: dict[str, object] = {}
+#: 一次性任务（跑完就结束是正常的）：guard 不许重建它们。
+_VITAL_ONESHOT: set[str] = set()
 #: 每个任务被重启的次数（写进日志，方便判断是不是反复在崩）
 _VITAL_RESTARTS: dict[str, int] = {}
 
 
-def _spawn_vital(name: str, factory) -> None:
+def _spawn_vital(name: str, factory, oneshot: bool = False) -> None:
     """创建/重建一个长命后台任务，并把异常打到日志里（不再静默）。
 
     `asyncio.create_task` 的异常**没人 retrieve 就等于消失在 devnull**：
     exe 是窗口模式，stderr 是空的。以前 `_supervise_loop` 一旦因为
     BaseException（或被别的任务连带取消）结束，房间守护就永久消失，
     而界面上一切正常 —— 用户只会说「机器人有时候自己就关了」。
+
+    `factory` 必须是**可调用对象**（每次调用返回一个新协程）。传进来一个
+    已经建好的协程对象是最容易犯的错：它只能 await 一次，被重建时就报
+    `cannot reuse already awaited coroutine`，而 `_vital_guard_loop` 会每
+    30 秒重试一次 —— 日志被刷满，任务永远起不来。这里直接拦住并关掉它。
     """
+    if not callable(factory):
+        # 协程对象既不能 call 也不能复用：关掉它（否则 Python 会警告
+        # "coroutine was never awaited"），并明确报错到日志。
+        if hasattr(factory, "close"):
+            try:
+                factory.close()  # type: ignore[union-attr]
+            except Exception:  # noqa: BLE001
+                pass
+        logger.error(
+            "后台任务 %s 的 factory 不是可调用对象（%s）—— 必须传函数，不能传已建好的协程",
+            name, type(factory).__name__)
+        return
     _VITAL_FACTORIES[name] = factory
+    if oneshot:
+        _VITAL_ONESHOT.add(name)
     try:
-        task = asyncio.create_task(factory(), name=f"vital-{name}")
+        coro = factory()
+        if not inspect.isawaitable(coro):
+            logger.error("后台任务 %s 的 factory 没有返回协程（返回了 %s）",
+                         name, type(coro).__name__)
+            return
+        task = asyncio.create_task(coro, name=f"vital-{name}")
     except Exception as exc:  # noqa: BLE001
         logger.error("后台任务 %s 启动失败：%s", name, exc)
         return
@@ -1574,6 +1816,9 @@ def _spawn_vital(name: str, factory) -> None:
         exc = t.exception()
         if exc is not None:
             logger.error("后台任务 %s 意外结束：%s", _name, exc, exc_info=exc)
+        elif _name in _VITAL_ONESHOT:
+            # 一次性任务跑完是正常的，别拿 WARNING 污染日志
+            logger.info("后台任务 %s 已完成（一次性任务）", _name)
         else:
             logger.warning("后台任务 %s 提前结束（没有异常）", _name)
 
@@ -1590,7 +1835,7 @@ async def _vital_guard_loop() -> None:
     while True:
         await asyncio.sleep(30)
         for name, task in list(_VITAL_TASKS.items()):
-            if name == "vital_guard":
+            if name == "vital_guard" or name in _VITAL_ONESHOT:
                 continue
             if not task.done():
                 continue
@@ -1766,12 +2011,14 @@ def _clear_crash_state(room_id: str) -> None:
 
 
 def _read_crash_info(room_id: str) -> dict:
+    """读崩溃详情。返回值也过 `_json_safe`：它是 `/api/rooms` 响应的一部分，
+    里面的 `Infinity`/`NaN` 会让整个房间列表 500（见 `_json_safe`）。"""
     try:
         path = _crash_info_path(room_id)
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
-                return data
+                return _json_safe(data)
     except Exception:  # noqa: BLE001
         pass
     return {}
@@ -2088,8 +2335,20 @@ async def _auth_gate(request: Request, call_next):
     if request.method == "GET" and path in _PUBLIC_EXTERNAL_GETS:
         return await call_next(request)
 
-    if _rate_limited(client_ip):
-        return JSONResponse({"error": "rate limited"}, status_code=429)
+    if path == "/api/proxy_image":
+        # 图片单独一个宽松的桶：一屏排行榜 50 个头像不该把「保存」按钮饿死。
+        _limited = _image_rate_limited(client_ip)
+    else:
+        _limited = _rate_limited(client_ip)
+    if _limited:
+        # 以前是 `{"error":"rate limited"}` —— 英文、没说多久、也没说怎么办，
+        # 前端把它原样拼进「加载失败: ...」，用户完全不知道是「太快了」。
+        return JSONResponse(
+            {"error": "操作过于频繁，请稍等几秒再试（每个 IP 每分钟最多 60 次接口请求）",
+             "hint": "rate_limited"},
+            status_code=429,
+            headers={"Retry-After": "10"},
+        )
 
     # API paths need auth
     if not _check_auth(request):
@@ -2217,12 +2476,9 @@ async def api_login(request: Request):
     if cl > _LOGIN_MAX_BODY:
         return JSONResponse({"error": "payload too large"}, status_code=413)
 
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
-    if not isinstance(body, dict):
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     username = str(body.get("username", "") or "")
     password = str(body.get("password", "") or "")
@@ -2400,7 +2656,7 @@ def _api_ranking_blocking(start: str, end: str, gift_type: str = "all"):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:
         logger.exception("ranking api failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
     finally:
         if conn is not None:
             try:
@@ -2499,7 +2755,7 @@ def _api_user_gifts_blocking(uid: int, date: str, gift_type: str = "all"):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:
         logger.exception("user_gifts api failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
     finally:
         if conn is not None:
             try:
@@ -2541,7 +2797,7 @@ def _api_user_dates_blocking(uid: int):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:
         logger.exception("user_dates api failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
     finally:
         if conn is not None:
             try:
@@ -2568,10 +2824,9 @@ async def api_time():
 @app.post("/api/delete_old")
 async def api_delete_old(request: Request):
     """删除指定日期之前的数据."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     date_str = body.get("date", "")
     try:
@@ -2589,7 +2844,7 @@ async def api_delete_old(request: Request):
         return JSONResponse({"error": str(exc)}, status_code=404)
     except Exception as exc:  # noqa: BLE001
         logger.exception("delete failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 def _delete_old_legacy_blocking(before_ts: int, cut_month: str) -> dict:
@@ -2815,10 +3070,9 @@ async def api_get_llm_config():
 @app.post("/api/llm_config")
 async def api_save_llm_config(request: Request):
     """保存 LLM 配置到 config.yaml 并更新内存."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     # 更新内存中的配置
     for key in ("enabled", "provider", "api_key", "base_url", "model", "wake_word", "temperature", "top_p", "max_tokens", "system_prompt"):
@@ -2872,10 +3126,9 @@ async def api_save_llm_config(request: Request):
 @app.post("/api/llm_test")
 async def api_llm_test(request: Request):
     """测试 LLM 连接."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     from app.llm_client import LLMClient
 
@@ -2984,10 +3237,9 @@ async def api_bili_login_status(session_id: str):
 @app.post("/api/bili_login/save")
 async def api_bili_login_save(request: Request):
     """保存 B站 二维码登录凭据并重启服务."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
     session_id = body.get("session_id", "")
     sess = _BILI_LOGIN_SESSIONS.get(session_id)
     if not sess:
@@ -3086,10 +3338,15 @@ _TEMPLATES_PATH: str = "data/templates.json"
 
 
 def _load_templates() -> dict:
+    """读模板。**必须过 `_json_safe`**：模板是用户能直接改的 JSON
+    （还有「导出/导入」按钮会把它整份搬运），里面出现 `Infinity`/`NaN`
+    时 `/api/templates` 会在序列化响应这一步 500 —— 模板页整个打不开。"""
     p = _base() / _TEMPLATES_PATH
     if p.exists():
         try:
-            return json.loads(p.read_text(encoding="utf-8"))
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return _json_safe(data)
         except Exception:
             pass
     return {"llm_templates": [], "bot_templates": []}
@@ -3110,13 +3367,12 @@ async def api_get_templates():
 @app.post("/api/templates")
 async def api_save_template(request: Request):
     """保存一个预设模板."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     ttype = body.get("type", "")  # "llm" or "bot"
-    name = body.get("name", "").strip()
+    name = _sfield(body, "name").strip()
     config = body.get("config", {})
     if not name or not config:
         return JSONResponse({"error": "name and config required"}, status_code=400)
@@ -3140,13 +3396,12 @@ async def api_save_template(request: Request):
 @app.delete("/api/templates")
 async def api_delete_template(request: Request):
     """删除一个预设模板."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     ttype = body.get("type", "")
-    name = body.get("name", "").strip()
+    name = _sfield(body, "name").strip()
     data = _load_templates()
     key = f"{ttype}_templates"
     if key in data:
@@ -3286,10 +3541,9 @@ def _apply_general_to_rooms(body: dict, old_global: dict | None = None
 @app.post("/api/general_config")
 async def api_save_general_config(request: Request):
     """保存机器人全局配置到 config.yaml，并**同步到跟随全局的房间**。"""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     # **整段丢到线程里**。实测 6 个房间时这条请求在事件循环里停顿 195 ms
     # （根配置 + 6 个房间各一次「读全文 YAML → merge → dump → 写」）。
@@ -3349,18 +3603,17 @@ async def api_list_users(request: Request):
 @app.post("/api/users/update")
 async def api_update_user(request: Request):
     """添加/修改用户（管理员或主播）."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
-    username = body.get("username", "").strip()
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
+    username = _sfield(body, "username").strip()
     if not username:
         return JSONResponse({"error": "username required"}, status_code=400)
 
     users = _load_users()
     password = body.get("password", "")
-    role = body.get("role", "user")
-    rooms = body.get("rooms", body.get("allowed_rooms", []))
+    role = _sfield(body, "role", "user") or "user"
+    rooms = _listfield(body, "rooms") or _listfield(body, "allowed_rooms")
 
     if password:
         users[username] = {
@@ -3442,11 +3695,10 @@ async def api_set_admin_password(request: Request):
     `api_admin_delete_user` 里（`if username == "admin": cannot delete admin`）——
     那条守卫保护的正是这个幽灵账号，真账号一个都没保护到。
     """
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
-    new_pass = str(body.get("password", "") or "").strip()
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
+    new_pass = _sfield(body, "password").strip()
     if len(new_pass) < 4:
         return JSONResponse({"error": "password too short"}, status_code=400)
 
@@ -3494,12 +3746,11 @@ async def api_admin_list_users():
 @app.post("/api/admin/users")
 async def api_admin_create_user(request: Request):
     """管理员创建用户."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
-    username = body.get("username", "").strip()
-    password = body.get("password", "").strip()
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
+    username = _sfield(body, "username").strip()
+    password = _sfield(body, "password").strip()
     if not username or not password:
         return JSONResponse({"error": "username and password required"}, status_code=400)
     if len(password) < 4:
@@ -3509,7 +3760,7 @@ async def api_admin_create_user(request: Request):
     if username in users:
         return JSONResponse({"error": "user already exists"}, status_code=409)
 
-    role = body.get("role", "user")
+    role = _sfield(body, "role", "user") or "user"
     allowed_rooms = body.get("allowed_rooms", [])
     users[username] = {
         "password_hash": _hash_password(password),
@@ -3523,16 +3774,15 @@ async def api_admin_create_user(request: Request):
 @app.put("/api/admin/users/{username}")
 async def api_admin_update_user(username: str, request: Request):
     """管理员修改用户（角色、密码、授权房间）."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     users = _load_users()
     if username not in users:
         return JSONResponse({"error": "user not found"}, status_code=404)
 
-    password = body.get("password", "").strip()
+    password = _sfield(body, "password").strip()
     if password:
         if len(password) < 4:
             return JSONResponse({"error": "password too short"}, status_code=400)
@@ -3544,7 +3794,11 @@ async def api_admin_update_user(username: str, request: Request):
         if role in ("admin", "user"):
             users[username]["role"] = role
     if "allowed_rooms" in body:
-        users[username]["allowed_rooms"] = body["allowed_rooms"]
+        # 必须过 `_listfield`：直接把 body 里的值存进去的话，传个字符串
+        # "1946287911" 会被下游 `set(allowed or [])` 拆成 7 个单字符房间号
+        # —— 用户被授权的房间**一个都不生效**，还多出 7 个不存在的房间。
+        # 传 dict 更糟：`set(dict)` 拿的是键。
+        users[username]["allowed_rooms"] = _listfield(body, "allowed_rooms")
 
     _save_users(users)
     if password:
@@ -3577,10 +3831,9 @@ async def api_admin_delete_user(username: str, request: Request):
 @app.post("/api/user/password")
 async def api_user_change_password(request: Request):
     """用户修改自己的密码并可修改用户名。需要旧密码验证."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     token = request.cookies.get("session", "")
     username, role, _ = _user_role(token)
@@ -3588,8 +3841,8 @@ async def api_user_change_password(request: Request):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
     old_password = body.get("old_password", "")
-    new_password = body.get("new_password", "").strip()
-    new_username = body.get("new_username", "").strip()
+    new_password = _sfield(body, "new_password").strip()
+    new_username = _sfield(body, "new_username").strip()
 
     if not old_password or not new_password:
         return JSONResponse({"error": "old_password and new_password required"}, status_code=400)
@@ -4424,7 +4677,7 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # 要以心跳里的 waiting_login 为准，不能只看文件时间。
         hb = _read_room_json(rid, "bot_status.json")
         r["heartbeat"] = hb
-        hb_age = now - int(hb["ts"]) if hb.get("ts") else None
+        hb_age = now - _safe_int(hb.get("ts")) if _safe_int(hb.get("ts")) else None
         r["heartbeat_age"] = hb_age
         # B站凭证状态（needs_login → 前端引导重新扫码）
         auth_st = _read_room_json(rid, "auth_status.json")
@@ -4456,12 +4709,12 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # 「收到礼物但没记上」：分成解码失败 / 缺昵称 / 缺 uid / 去重四类。
         # 以前只有 dropped_no_uid 一项，其他三类都是静默丢弃 —— 用户报
         # 「统计全是 0」时我们完全无法判断是哪一类。
-        seen = int(hb.get("gift_seen") or 0)
-        recorded = int(hb.get("gift_recorded") or 0)
-        decode_fail = int(hb.get("gift_dropped_decode") or 0)
-        no_uname = int(hb.get("gift_dropped_no_uname") or 0)
-        no_uid = int(hb.get("dropped_no_uid") or 0)
-        dup = int(hb.get("gift_dropped_dup") or 0)
+        seen = _safe_int(hb.get("gift_seen") or 0)
+        recorded = _safe_int(hb.get("gift_recorded") or 0)
+        decode_fail = _safe_int(hb.get("gift_dropped_decode") or 0)
+        no_uname = _safe_int(hb.get("gift_dropped_no_uname") or 0)
+        no_uid = _safe_int(hb.get("dropped_no_uid") or 0)
+        dup = _safe_int(hb.get("gift_dropped_dup") or 0)
         # 「收到但一件都没记上」才算问题。但**全部被去重**是正常的：
         # 灰度期同一件礼物会同时走新旧协议推两次，seen 涨而 recorded 不涨。
         # 只有「丢掉的比重复的多」才说明真的丢了东西。
@@ -4496,7 +4749,7 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # 解码失败也要看「最近还在失败吗」：只靠累计值的话，五天前一条 V2
         # 解不开会让红条挂到进程重启为止（同一个累计值陷阱）。
         try:
-            decode_age = int(hb.get("gift_decode_fail_age_seconds"))
+            decode_age = _safe_int(hb.get("gift_decode_fail_age_seconds"))
         except (TypeError, ValueError):
             decode_age = -1
         decode_recent = decode_fail > 0 and (decode_age < 0 or decode_age < 900)
@@ -4518,9 +4771,9 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # 而心跳里一直有这个 `dropped_stats` 计数 —— 只是以前 WebUI 从来不读它。
         # 于是用户看到的现象是「统计比实际少」，页面上一切正常、日志里一句 error。
         # 和 no_uid 一样按「最近还在失败吗」判定，累计值只用于显示。
-        dropped_stat = int(hb.get("dropped_stats") or 0)
+        dropped_stat = _safe_int(hb.get("dropped_stats") or 0)
         try:
-            stat_age = int(hb.get("stats_fail_age_seconds"))
+            stat_age = _safe_int(hb.get("stats_fail_age_seconds"))
         except (TypeError, ValueError):
             stat_age = -1
         if dropped_stat > 0 and 0 <= stat_age < 900:
@@ -4531,7 +4784,7 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # 礼物一件不统计」时界面上完全正常，用户只能说「莫名其妙关了」。
         # 阈值和守护进程一致（180 秒没有任何事件 = 半开连接）。
         try:
-            silent = int(hb.get("event_silent_seconds"))
+            silent = _safe_int(hb.get("event_silent_seconds"))
         except (TypeError, ValueError):
             silent = -1
         task_alive = hb.get("danmaku_task_alive")
@@ -4556,10 +4809,10 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # 「查不到直播间状态」：和「没开播」在 `_is_room_live()` 里都返回 False，
         # 但后果完全不同 —— 查不到就意味着不知道该不该连弹幕，可能整场都不统计。
         try:
-            live_fail_age = int(hb.get("live_check_fail_age_seconds"))
+            live_fail_age = _safe_int(hb.get("live_check_fail_age_seconds"))
         except (TypeError, ValueError):
             live_fail_age = -1
-        live_fail_count = int(hb.get("live_check_fail_count") or 0)
+        live_fail_count = _safe_int(hb.get("live_check_fail_count") or 0)
         if live_fail_count > 0 and 0 <= live_fail_age < 900:
             r["live_issue"] = {"count": live_fail_count, "age": live_fail_age}
         # ── 事件诊断：回答「统计为什么是 0」而**什么都没丢**的那种情况 ──
@@ -4590,7 +4843,7 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         for src_key, out_key in (("last_gift_ts", "last_gift_age_seconds"),
                                  ("last_danmaku_ts", "last_danmaku_age_seconds")):
             try:
-                ts = int(hb.get(src_key) or 0)
+                ts = _safe_int(hb.get(src_key) or 0)
             except Exception:  # noqa: BLE001
                 # `int(float('inf'))` 抛 **OverflowError**，不在 (TypeError, ValueError)
                 # 里 —— 一条脏心跳就能让整个 `/api/rooms` 500（用户看到「后台打不开」）。
@@ -4644,11 +4897,11 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # 「五天前崩过一次」和「现在每 30 秒崩一次」在界面上长得一模一样，
         # 结果就是用户学会无视所有横幅。累计次数仍然显示，但只作参考。
         try:
-            restarts = int(hb.get("bg_restarts") or 0)
+            restarts = _safe_int(hb.get("bg_restarts") or 0)
         except (TypeError, ValueError):
             restarts = 0
         try:
-            restart_age = int(hb.get("bg_restart_age_seconds"))
+            restart_age = _safe_int(hb.get("bg_restart_age_seconds"))
         except (TypeError, ValueError):
             restart_age = -1
         if restarts > 0 and (restart_age < 0 or restart_age < 900):
@@ -4659,7 +4912,7 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
             r["crash_info"] = crash
             # 暂停自动重启时要一直显示（不然用户过十几分钟回来提示就消失了，
             # 又变成「莫名其妙停了」）；普通崩溃只在 15 分钟内提示「已自动重启」。
-            r["recent_crash"] = bool(crash.get("paused")) or (now - int(crash.get("ts") or 0)) < 900
+            r["recent_crash"] = bool(crash.get("paused")) or (now - _safe_int(crash.get("ts") or 0)) < 900
         else:
             r["recent_crash"] = False
         # 「进程说是 running，但心跳已经停了」—— 用户最容易误解的状态：
@@ -4673,11 +4926,11 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
         # WebUI 正在读 bot_status.json 时 `os.replace` 会失败）。
         # 机器人在恢复写成功后才报得出来，所以这条只在「刚才失败过」时显示。
         try:
-            hb_fail_streak = int(hb.get("heartbeat_write_fail_streak") or 0)
+            hb_fail_streak = _safe_int(hb.get("heartbeat_write_fail_streak") or 0)
         except Exception:  # noqa: BLE001
             hb_fail_streak = 0
         try:
-            hb_fail_age = int(hb.get("heartbeat_write_fail_age_seconds"))
+            hb_fail_age = _safe_int(hb.get("heartbeat_write_fail_age_seconds"))
         except Exception:  # noqa: BLE001
             hb_fail_age = -1
         if hb_fail_streak > 0 and 0 <= hb_fail_age < 900:
@@ -4707,8 +4960,8 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
             if hb_acc and cfg_acc and hb_acc != cfg_acc:
                 drift.append("account_uid")
             try:
-                hb_room = int(hb.get("room_display_id") or 0)
-                cfg_room = int(r.get("room_display_id") or 0)
+                hb_room = _safe_int(hb.get("room_display_id") or 0)
+                cfg_room = _safe_int(r.get("room_display_id") or 0)
             except Exception:  # noqa: BLE001
                 hb_room = cfg_room = 0
             if hb_room and cfg_room and hb_room != cfg_room:
@@ -4773,10 +5026,9 @@ async def api_list_rooms(request: Request):
 @app.post("/api/rooms")
 async def api_create_room(request: Request):
     """新建房间: 传入 anchor_uid, 可选 room_display_id / bot_name / port."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     anchor_uid = body.get("anchor_uid")
     if not anchor_uid:
@@ -5082,10 +5334,9 @@ async def api_get_room_config(room_id: str, request: Request):
 @app.post("/api/rooms/{room_id}/config")
 async def api_save_room_config(room_id: str, request: Request):
     """保存房间配置."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
     from app.config import get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
@@ -5130,10 +5381,9 @@ async def api_room_config_export(room_id: str, request: Request):
 @app.post("/api/rooms/{room_id}/config/import")
 async def api_room_config_import(room_id: str, request: Request):
     """导入 JSON 配置覆盖房间配置。"""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
     from app.config import get_room_path
     cfg_path = get_room_path(room_id, base_dir=_ROOMS_BASE_DIR) / "config.yaml"
     if not cfg_path.exists():
@@ -5447,10 +5697,9 @@ async def api_llm_config_export():
 @app.post("/api/llm_config/import")
 async def api_llm_config_import(request: Request):
     """导入 JSON 覆盖 LLM 配置。"""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
     for key in ("enabled", "provider", "api_key", "base_url", "model", "wake_word", "temperature", "top_p", "max_tokens", "system_prompt"):
         if key in body:
             _LLM_CONFIG_DICT[key] = body[key]
@@ -5544,10 +5793,9 @@ def _get_account_rooms(uid: str) -> list[dict[str, Any]]:
 @app.post("/api/bili_accounts")
 async def api_bili_login_account(request: Request):
     """生成 B站 二维码用于登录账号（保存到 accounts/<uid>/credential.json）."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     account_uid = body.get("uid", "")
     # 不强制 UID — 如果没传，登录后自动从 credential 提取
@@ -5592,10 +5840,9 @@ async def api_list_accounts():
 @app.post("/api/bili_accounts/save")
 async def api_save_account_credential(request: Request):
     """保存扫码登录后的凭据到 accounts/<uid>/credential.json."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"ok": False, "error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     session_id = body.get("session_id", "")
     sess = _BILI_LOGIN_SESSIONS.get(session_id)
@@ -5833,11 +6080,10 @@ async def api_delete_account(uid: str):
 @app.post("/api/bili_accounts/{uid}/nickname")
 async def api_update_account_nickname(uid: str, request: Request):
     """修改 B站 账号的显示名称."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
-    nickname = body.get("nickname", "").strip()
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
+    nickname = _sfield(body, "nickname").strip()
     if not nickname:
         return JSONResponse({"error": "nickname required"}, status_code=400)
     meta_path = _get_account_dir(uid) / "meta.yaml"
@@ -5992,7 +6238,7 @@ async def api_room_log_export(room_id: str):
             filename=f"bot_{room_id}.log",
         )
     except Exception as exc:
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 @app.post("/api/rooms/{room_id}/log/clear")
@@ -6005,7 +6251,7 @@ async def api_room_log_clear(room_id: str):
             log_path.write_text("", encoding="utf-8")
         return {"ok": True}
     except Exception as exc:
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 @app.get("/api/rooms/{room_id}/log")
@@ -6030,7 +6276,7 @@ async def api_room_log(room_id: str, request: Request, lines: int = 200):
         tail = text.splitlines() if text else []
         return {"lines": tail, "total": len(tail), "truncated_to": want}
     except Exception as exc:
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 def _room_ranking_blocking(room_id: str, rStart: str, rEnd: str, rType: str) -> dict:
@@ -6127,7 +6373,7 @@ async def api_room_ranking(room_id: str, rStart: str = "", rEnd: str = "", rType
         # 用户看到的就是「所有统计都是 0」，而真实原因（比如某行 raw_json 损坏导致
         # SQLite 报 malformed JSON）被完全吞掉了。
         logger.exception("room %s ranking failed", room_id)
-        return JSONResponse({"error": _err_text(exc, "统计查询失败：")}, status_code=500)
+        return _error_response(exc, "统计查询失败：")
 
 
 @app.get("/api/rooms/{room_id}/user_gifts")
@@ -6227,7 +6473,7 @@ def _api_room_user_gifts_blocking(room_id: str, uid: int = 0, date: str = "", gi
         # 以前是裸 `except: return []` —— 查库失败（库损坏 / 权限 / 锁超时）和
         # 「这一天真的没有送礼」在界面上完全一样，用户只会说「统计没了」。
         logger.warning("room %s user_gifts failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": _err_text(exc, "读取礼物明细失败：")}, status_code=500)
+        return _error_response(exc, "读取礼物明细失败：")
     finally:
         if conn is not None:
             try:
@@ -6263,7 +6509,7 @@ async def api_room_guards(room_id: str, rStart: str = "", rEnd: str = "", limit:
             _guards_blocking, db_path, rStart, rEnd, max(1, min(limit, 1000)))
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s guards query failed: %s", room_id, exc)
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 @app.get("/api/rooms/{room_id}/user_dates")
@@ -6296,7 +6542,7 @@ def _api_room_user_dates_blocking(room_id: str, uid: int = 0):
     except Exception as exc:  # noqa: BLE001
         # 静默返回 [] 会让日历变成「这个月一条记录都没有」，而真实原因是查库失败
         logger.warning("room %s user_dates failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": _err_text(exc, "读取有数据的日期失败：")}, status_code=500)
+        return _error_response(exc, "读取有数据的日期失败：")
     finally:
         # **查询失败也要关连接**。以前 `conn.close()` 写在成功路径上，
         # 失败时连接泄漏 —— 而 Windows 上被 sqlite 打开的文件**不允删除/替换**，
@@ -6341,7 +6587,7 @@ async def api_room_all_dates(room_id: str):
     except Exception as exc:  # noqa: BLE001
         # 和上面两个同理：日历里「全灰」和「查询失败」必须能区分开
         logger.warning("room %s all_dates failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": _err_text(exc, "读取日期列表失败：")}, status_code=500)
+        return _error_response(exc, "读取日期列表失败：")
 
 
 def _export_all_blocking(
@@ -6382,10 +6628,12 @@ def _export_all_blocking(
                 params.extend([lo, hi])
             conditions.append("(" + " OR ".join(ors) + ")")
         else:
-            try:
-                lo, hi = _day_bounds(date_from, date_to)
-            except ValueError:
-                lo = hi = None
+            # **不合法日期不许静默变成「不限」**。以前这里是
+            # `except ValueError: lo = hi = None` —— 用户把日期填错（手改 URL、
+            # 书签里留着旧值）时，接口返回 200 + **整个房间的全部记录**，
+            # 页面上却写着「按所选日期导出」。导出是一次性动作，多给的这批数据
+            # 用户不会发现，也不会去核对。现在让 BadDateError 冒上去 → 400。
+            lo, hi = _day_bounds(date_from, date_to)
             if lo is not None:
                 conditions.append("ts >= ?")
                 params.append(lo)
@@ -6530,7 +6778,7 @@ async def api_room_export_all(
     except Exception as exc:
         # 不要 return []：那会让"导出失败"和"没有数据"完全无法区分
         logger.exception("room %s export failed", room_id)
-        return JSONResponse({"error": _err_text(exc, "导出失败：")}, status_code=500)
+        return _error_response(exc, "导出失败：")
 
 
 def _parse_raw_json(value) -> dict:
@@ -7079,10 +7327,9 @@ def _delete_old_blocking(db_path: Path, date_str: str, data_type: str) -> dict:
 @app.post("/api/rooms/{room_id}/delete_old")
 async def api_room_delete_old(room_id: str, request: Request):
     """删除指定房间的旧数据. data_type: 'gift' | 'danmaku' | 'all'."""
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     date_str = body.get("date", "")
     data_type = body.get("type", "gift")
@@ -7097,7 +7344,7 @@ async def api_room_delete_old(room_id: str, request: Request):
         # 删除 + 重算聚合放线程（见函数注释）
         return await asyncio.to_thread(_delete_old_blocking, db_path, date_str, data_type)
     except Exception as exc:
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 def _clean_orphan_monthly_stats(db_path: Path) -> None:
@@ -7280,7 +7527,7 @@ async def api_get_danmaku_log(request: Request, room_id: str = "", limit: int = 
             _parse_dates_param(dates))
     except Exception as exc:  # noqa: BLE001
         logger.exception("danmaku_log get failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 @app.get("/api/rooms/{room_id}/danmaku/dates")
@@ -7293,7 +7540,7 @@ async def api_room_danmaku_dates(room_id: str):
         return await asyncio.to_thread(_danmaku_dates_blocking, db_path)
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku dates failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": _err_text(exc, "读取弹幕日期失败：")}, status_code=500)
+        return _error_response(exc, "读取弹幕日期失败：")
 
 
 @app.get("/api/rooms/{room_id}/danmaku/export")
@@ -7328,7 +7575,7 @@ async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku export failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 @app.delete("/api/rooms/{room_id}/danmaku/clear")
@@ -7347,7 +7594,7 @@ async def api_room_danmaku_clear_dates(room_id: str, date_from: str = "", date_t
             _parse_dates_param(dates))
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku clear failed: %s", room_id, exc, exc_info=True)
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 
@@ -7434,7 +7681,7 @@ async def api_external_user_stats(
         return await asyncio.to_thread(_external_user_stats_blocking, db_path, uid, period)
     except Exception as exc:
         logger.exception("external user_stats failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 @app.get("/api/external/api_token")
@@ -7873,7 +8120,7 @@ async def api_external_ranking(
         return await asyncio.to_thread(_external_ranking_blocking, db_path, period, gift_type, limit)
     except Exception as exc:
         logger.exception("external ranking failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 def _external_room_stats_blocking(db_path: Path, period) -> dict:
@@ -7961,17 +8208,16 @@ async def api_external_room_stats(
         return await asyncio.to_thread(_external_room_stats_blocking, db_path, period)
     except Exception as exc:
         logger.exception("external room_stats failed")
-        return JSONResponse({"error": _err_text(exc)}, status_code=500)
+        return _error_response(exc)
 
 
 @app.post("/api/external/api_domain")
 async def api_external_save_domain(request: Request):
     """保存 API 外部域名到配置文件并更新内存。"""
     global _API_DOMAIN
-    try:
-        body = await request.json()
-    except Exception:
-        return JSONResponse({"error": "bad request"}, status_code=400)
+    body, _bad_body = await _json_object(request)
+    if _bad_body is not None:
+        return _bad_body
 
     domain = str(body.get("domain", "")).strip().rstrip("/")
     _API_DOMAIN = domain
@@ -12023,6 +12269,14 @@ createApp({
                 if (dateTo2) params.set('date_to', dateTo2);
                 const res = await fetch(`/api/rooms/${roomId}/export_all?${params}`);
                 if (!res.ok) { const txt = await res.text(); errExport.value = '请求失败: ' + txt.slice(0,80); loadingExport.value = false; return; }
+                // **按用户筛选的这条路径以前不读这两个响应头** —— 超过上限时
+                // 静默只显示前 3000 条，而界面上写的是「该用户的送礼记录」，
+                // 用户会以为这个月就这么多。和上面那条路径保持同一口径。
+                if (res.headers.get('X-Ayabot-Truncated') === '1') {
+                    const total = res.headers.get('X-Ayabot-Total-Rows') || '?';
+                    errExport.value = `数据较多（共 ${total} 条），这里只显示排序后的前部分。`
+                        + '请缩小日期范围，或直接用「数据管理」里的导出。';
+                }
                 const data = await res.json();
                 exportList.value = (data || []).map((item, idx) => ({
                     ...item,

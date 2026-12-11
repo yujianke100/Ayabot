@@ -121,8 +121,14 @@ def main() -> int:
             i = src.find(f"async def {fn}(")
             j = src.find("\n@app.", i)
             body_txt = src[i:j if j > 0 else i + 4000]
-            ok(f"{fn} 失败时返回 500",
-               "status_code=500" in body_txt,
+            # 「失败时给 5xx」现在有两种合法写法：
+            #   - 直接 `JSONResponse(..., status_code=500)`；
+            #   - `_error_response(exc, ...)`（统一入口：数据库错误翻中文，
+            #     日期错误给 400，其余给 500）。
+            # 只认第一种会让一次正当重构被当成回归（实测就是这样假红的）。
+            # 真正的行为在 [1] 段验过（库坏掉时确实是 500）。
+            ok(f"{fn} 失败时返回 5xx",
+               "status_code=500" in body_txt or "_error_response(exc" in body_txt,
                [ln.strip() for ln in body_txt.splitlines() if "except Exception" in ln][:2])
         ok("前端日历加载失败会提示用户",
            "读取有数据的日期失败" in src)

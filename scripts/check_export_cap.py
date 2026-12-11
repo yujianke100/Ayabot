@@ -142,6 +142,14 @@ def main() -> int:
         seg = seg[: seg.index("async function ", 20)]
         ok("读 X-Ayabot-Truncated", "X-Ayabot-Truncated" in seg)
         ok("读总数头", "X-Ayabot-Total-Rows" in seg)
+        # **两条导出路径都要读**：`loadExport` 里先查「按日期/类型筛选」，
+        # 再查「按用户筛选」—— 以前只有第一条读了截断头，第二条静默只显示前
+        # 3000 条，界面上却写着「该用户的送礼记录」。用「出现过」当断言时，
+        # 只要有一条路径读了就绿（实测就是这样漏过去的）。
+        ok("两条导出路径都读截断头（不是只读一处）",
+           seg.count("X-Ayabot-Truncated") >= 2, seg.count("X-Ayabot-Truncated"))
+        ok("两条路径都给出了「缩小日期范围」的提示",
+           seg.count("缩小日期范围") >= 2, seg.count("缩小日期范围"))
         ok("提示里给出总数和「缩小日期范围」", "缩小日期范围" in seg)
         ok("前端用 res.headers.get（浏览器里不区分大小写）",
            "res.headers.get('X-Ayabot-Truncated')" in seg)

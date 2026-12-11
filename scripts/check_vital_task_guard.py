@@ -62,6 +62,10 @@ def main() -> int:
            "create_task(_supervise_loop()" not in body)
         ok("不再裸 asyncio.create_task(_auto_start_rooms())",
            "create_task(_auto_start_rooms()" not in body)
+        # **一次性任务不能进 guard 的重建名单**：`_auto_start_rooms` 跑完就返回，
+        # 被当成「长命任务死了」每 30 秒重建一次的话，日志会无限刷
+        # 「auto-start: N rooms auto-started」，测试/预览环境里立刻变成忙循环。
+        ok("auto_start 标了 oneshot=True", "oneshot=True" in body)
 
     print("[2] 意外结束必须留下日志")
     guard = next((n for n in ast.walk(tree)
@@ -72,6 +76,8 @@ def main() -> int:
         ok("guard 跳过自己（否则会无限翻倍）",
            re.search(r'if name == "vital_guard"', gbody) is not None, gbody[:80])
         ok("guard 只重建 done() 的任务", "task.done()" in gbody)
+        ok("guard 跳过一次性任务（oneshot 不许重建）",
+           "_VITAL_ONESHOT" in gbody, gbody[:120])
         ok("guard 每轮有 sleep（不能忙等烧 CPU）", "asyncio.sleep(" in gbody)
     ok("_spawn_vital 里 add_done_callback", "add_done_callback" in src)
     ok("异常分支打 ERROR", re.search(
@@ -124,6 +130,23 @@ async def _behavior(srv) -> None:
         srv._VITAL_TASKS["vital_guard"] = _FakeDone()
         await _one_guard_round(srv)
         ok("guard 不重建自己", srv._VITAL_TASKS["vital_guard"] is not None)
+
+        # 一次性任务（oneshot=True）跑完之后不许被重建
+        oneshot_calls = {"n": 0}
+
+        async def one_shot() -> None:
+            oneshot_calls["n"] += 1
+            return
+
+        srv._spawn_vital("probe_oneshot", one_shot, oneshot=True)
+        await asyncio.sleep(0.2)
+        ok("一次性任务正常结束（不算故障）",
+           srv._VITAL_TASKS["probe_oneshot"].done())
+        before = oneshot_calls["n"]
+        await _one_guard_round(srv)
+        await asyncio.sleep(0.2)
+        ok("一次性任务不会被 guard 重建", oneshot_calls["n"] == before,
+           f"{before} -> {oneshot_calls['n']}")
     finally:
         for name, t in list(srv._VITAL_TASKS.items()):
             if isinstance(t, asyncio.Task):
@@ -135,6 +158,7 @@ async def _behavior(srv) -> None:
         srv._VITAL_TASKS.clear()
         srv._VITAL_FACTORIES.clear()
         srv._VITAL_RESTARTS.clear()
+        srv._VITAL_ONESHOT.clear()
 
 
 class _FakeDone:
@@ -148,7 +172,7 @@ class _FakeDone:
 async def _one_guard_round(srv) -> None:
     """复刻 _vital_guard_loop 的循环体（不等 30 秒）。"""
     for name, task in list(srv._VITAL_TASKS.items()):
-        if name == "vital_guard" or not task.done():
+        if name == "vital_guard" or name in srv._VITAL_ONESHOT or not task.done():
             continue
         factory = srv._VITAL_FACTORIES.get(name)
         if factory is None:

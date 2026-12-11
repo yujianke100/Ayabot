@@ -104,9 +104,20 @@ def main() -> int:
     print("[2] 登录限速与请求体上限")
     ok("存在登录专用限速器", "def _login_limited(" in SRC)
     ok("IP 与用户名两个维度", "_LOGIN_MAX_IP_FAILS" in SRC and "_LOGIN_MAX_USER_FAILS" in SRC)
-    ok("登录路径在中间件里先查限速",
-       SRC.index('if path == "/api/login":')
-       < SRC.index("if _rate_limited(client_ip):"))
+    # 这句原来锚在 `if _rate_limited(client_ip):` 上，但限流改成按用途分桶后
+    # 那里变成了 `_limited = _rate_limited(client_ip)`，`.index()` 直接抛
+    # ValueError 把整条门禁打崩（不是变红，是崩）。改成带存在性检查的断言：
+    # 拿不到锚点就 FAIL，不要让脚本抛异常。
+    _i_login = SRC.find('if path == "/api/login":')
+    _i_biz = SRC.find("_limited = _rate_limited(client_ip)")
+    ok("登录路径在中间件里先于限流返回（并自带限速）",
+       _i_login >= 0 and _i_biz > 0 and _i_login < _i_biz
+       and "_login_limited(client_ip)" in SRC[_i_login:_i_biz],
+       f"login@{_i_login} bizlimit@{_i_biz}")
+    ok("限流按用途分桶（图片单独一桶）",
+       "_image_rate_limited(client_ip)" in SRC and "_RATE_LIMIT_IMAGE" in SRC)
+    ok("登录失败不占业务接口的额度",
+       "_login_record_fail" in SRC and "_RATE_LIMIT" not in SRC[SRC.find("def _login_record_fail"):SRC.find("def _purge_stale_state")])
     ok("登录请求体有上限", "_LOGIN_MAX_BODY" in SRC)
     ok("全局请求体有上限", "_MAX_REQUEST_BYTES" in SRC)
     ok("失败计数会被清理", '"login_fails": 0' in SRC)
@@ -147,6 +158,18 @@ def main() -> int:
     print("[5] 端到端（真起一个 uvicorn）")
     srv._rate_limited = lambda ip: False  # type: ignore[assignment]
     srv._login_limited = _real_login_limited  # type: ignore[assignment]
+    srv._LOGIN_FAILS.clear()
+
+    # 登录爆破不许消耗业务接口的额度：exe 下所有请求都来自 127.0.0.1，
+    # 共用一个桶时 60 次登录失败就把整个 WebUI 打成 429（连保存都点不动）。
+    _fake_ip = "10.99.99.99"
+    srv._RATE_LIMIT.pop(_fake_ip, None)
+    srv._RATE_LIMIT_IMAGE.pop(_fake_ip, None)
+    for _ in range(srv._LOGIN_MAX_IP_FAILS + 2):
+        srv._login_record_fail(_fake_ip, "burst")
+    ok("连续登录失败会触发登录限速", srv._login_limited(_fake_ip) is True)
+    ok("登录失败不写业务限流桶", _fake_ip not in srv._RATE_LIMIT)
+    ok("登录失败不写图片限流桶", _fake_ip not in srv._RATE_LIMIT_IMAGE)
     srv._LOGIN_FAILS.clear()
     server = uvicorn.Server(uvicorn.Config(srv.app, host="127.0.0.1", port=PORT,
                                           log_level="critical"))
