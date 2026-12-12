@@ -31,6 +31,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import shutil
 import sqlite3
@@ -167,9 +168,12 @@ def main() -> int:
         ok("有 _stats_drift_summary", "_stats_drift_summary" in methods)
         ok("有 _stats_recheck_path", "_stats_recheck_path" in methods)
         ok("心跳 payload 带 stats_drift", '"stats_drift": self._stats_drift_summary()' in bot_src)
-        ok("启动时先算一次", "self._stats_drift_summary()" in ast.unparse(
-            next(n for n in cls.body
-                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "run")))
+        # 启动时要**算**（不是只读缓存），而且必须是 `await ... to_thread`：
+        # 直接同步调会卡事件循环（20 万行 ~300ms，exe 下所有房间一起卡）。
+        run_code = ast.unparse(next(n for n in cls.body
+                                    if isinstance(n, ast.AsyncFunctionDef) and n.name == "run"))
+        ok("启动时先算一次", "await self._refresh_stats_drift(force=True)" in run_code,
+           [ln.strip() for ln in run_code.splitlines() if "drift" in ln][:3])
         # 不能每轮都算：缓存必须有
         drift_fn = next(n for n in cls.body
                         if isinstance(n, ast.FunctionDef) and n.name == "_stats_drift_summary")
@@ -183,20 +187,30 @@ def main() -> int:
         ok("_stats_recheck_path 用的是 stats_recheck",
            "stats_recheck" in recheck_code,
            recheck_code[-60:])
-        ok("摘要会检查并能删掉标记",
-           "_stats_recheck_path()" in code and "unlink" in code)
+        refresh_fn = next((n for n in cls.body
+                           if isinstance(n, ast.AsyncFunctionDef)
+                           and n.name == "_refresh_stats_drift"), None)
+        ok("有 _refresh_stats_drift", refresh_fn is not None)
+        refresh_code = ast.unparse(refresh_fn) if refresh_fn else ""
+        ok("刷新时会检查并能删掉标记",
+           "_stats_recheck_path()" in refresh_code and "unlink" in refresh_code)
+        ok("计算放在线程里（不卡事件循环）",
+           "asyncio.to_thread" in refresh_code, refresh_code[:80])
+        ok("失败后有冷却（不是每次都重试）",
+           "_stats_drift_retry_at" in refresh_code)
+        # 同步读那个方法绝不能出现查询/await
+        ok("_stats_drift_summary 只读缓存（没有 stats_drift_summary() 调用）",
+           "store.stats_drift_summary" not in code, code[:80])
 
-        # **行为级**：连调两次，底层查询只能跑一次。
-        # 只查源码里有没有 `_stats_drift_cache` 是不够的 —— 把 early-return
-        # 删掉之后那个名字还在（只是赋值成 None），断言照样绿（L5 假绿）。
+        # **行为级**：`_stats_drift_summary()` 必须只读缓存，一次 SQL 都不跑。
+        # 旧写法直接在这个方法里查库，20 万行要 300ms 且**卡事件循环**
+        # （exe 下所有房间共用），所以计算搬进了 `_refresh_stats_drift` 的线程里。
         from app.bot import LiveRobot as _LR
         from app.config import load_config as _lc
         room_cfg = Path(tempfile.mkdtemp(prefix="driftbot_"))
         try:
             (room_cfg / "rooms" / rid / "data").mkdir(parents=True)
             (room_cfg / "rooms" / rid / "config.yaml").write_text(
-                (ROOT / "rooms" / rid / "config.yaml").read_text(encoding="utf-8")
-                if (ROOT / "rooms" / rid / "config.yaml").exists() else
                 f"""room_display_id: "{rid}"
 anchor_uid: {rid}
 bot_name: t
@@ -209,24 +223,76 @@ rate_limit: {{send_interval_seconds: 3, max_text_len: 20, retry_count: 0}}
             cfg = _lc(str(room_cfg / "rooms" / rid / "config.yaml"))
             robot = _LR(cfg)
             calls = {"n": 0}
-            real = robot.store.stats_drift_summary
+            # **假对象必须完全独立**，不能再回调 `robot.store.stats_drift_summary`
+            # —— 那是主线程建的 sqlite 连接，从工作线程里调一样会抛
+            # `check_same_thread` 错误（第一版这么写，整段测试测的是异常路径）。
+            _PAYLOAD = {"ok": False, "gift_missing_events": 1, "gift_missing_items": 2,
+                        "gift_missing_value": 0, "blindbox_missing_items": 0,
+                        "months": 1, "month_list": ["2026-12"]}
 
             def _counted():  # noqa: ANN202
                 calls["n"] += 1
-                return real()
+                return dict(_PAYLOAD)
 
-            robot.store.stats_drift_summary = _counted       # type: ignore[assignment]
-            a = robot._stats_drift_summary()
-            b = robot._stats_drift_summary()
-            c = robot._stats_drift_summary()
-            ok("三次调用只算一次（缓存生效）", calls["n"] == 1, calls["n"])
-            ok("三次返回同一个对象", a is b is c)
-            # 标记文件必须能让它重算
+            # **桩要打在 `_open_drift_store` 上**，不能打在 `robot.store`：
+            # 计算是在 `asyncio.to_thread` 里跑的，而 `sqlite3` 连接有线程归属
+            # （主线程建的连接在别的线程用会抛 check_same_thread 错误）。
+            # 所以真实实现会在那个线程里**另开一个连接** —— 桩必须跟到那一层。
+            class _FakeStore:
+                def stats_drift_summary(self):        # noqa: ANN201
+                    return _counted()
+
+                def close(self):                      # noqa: ANN201
+                    return None
+
+            robot._open_drift_store = lambda: _FakeStore()   # type: ignore[assignment]
+
+            # ① 缓存为空时，同步读 **不** 触发查询
+            robot._stats_drift_cache = None
+            ok("缓存为空时同步读不跑 SQL（心跳路径不卡事件循环）",
+               robot._stats_drift_summary() is None and calls["n"] == 0, calls["n"])
+
+            # ② 首次刷新：跑一次、写进缓存
+            asyncio.run(robot._refresh_stats_drift(force=True))
+            ok("首次刷新跑了一次查询", calls["n"] == 1, calls["n"])
+            first = robot._stats_drift_summary()
+            ok("刷新后同步读拿到缓存", first is not None)
+
+            # ③ 缓存热时再刷新：不再查询
+            asyncio.run(robot._refresh_stats_drift())
+            ok("缓存热时不重复查询", calls["n"] == 1, calls["n"])
+            ok("拿到的还是同一份", robot._stats_drift_summary() is first)
+
+            # ④ 标记文件 → 强制重算一次，且标记被消费
             robot._stats_recheck_path().write_text("1", encoding="utf-8")
-            robot._stats_drift_summary()
-            ok("放标记后重算一次", calls["n"] == 2, calls["n"])
+            asyncio.run(robot._refresh_stats_drift())
+            ok("标记触发重算", calls["n"] == 2, calls["n"])
             ok("标记被消费掉（不会被反复触发）",
                not robot._stats_recheck_path().exists())
+
+            # ⑤ 计算失败 → 冷却，不是每次都重试
+            def _boom():  # noqa: ANN202
+                calls["n"] += 1
+                raise RuntimeError("库坏了")
+
+            class _BoomStore:
+                def stats_drift_summary(self):        # noqa: ANN201
+                    return _boom()
+
+                def close(self):                      # noqa: ANN201
+                    return None
+
+            robot._open_drift_store = lambda: _BoomStore()   # type: ignore[assignment]
+            robot._stats_drift_cache = None
+            robot._stats_drift_retry_at = 0.0
+            asyncio.run(robot._refresh_stats_drift(force=True))
+            n_after_fail = calls["n"]
+            asyncio.run(robot._refresh_stats_drift(force=True))
+            asyncio.run(robot._refresh_stats_drift())
+            ok("失败后冷却期内不再重试", calls["n"] == n_after_fail,
+               f"{n_after_fail} -> {calls['n']}")
+            ok("冷却时间被记下来", robot._stats_drift_retry_at > 0,
+               robot._stats_drift_retry_at)
             try:
                 robot.store.close()
             except Exception:  # noqa: BLE001

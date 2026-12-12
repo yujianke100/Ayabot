@@ -433,8 +433,10 @@ class LiveRobot:
         )
         self._poll_counter = 0
         self._is_live = False
-        # 启动时算一次统计偏差（第一个心跳里就带上，用户一打开就能看到）
-        self._stats_drift_summary()
+        # 启动时算一次统计偏差（第一个心跳里就带上，用户一打开就能看到）。
+        # `await` + `to_thread`：它在 20 万行的库上要 ~300ms，直接同步调用会
+        # 卡住事件循环（此时 WebUI 已经起来了，用户会看到页面卡一下）。
+        await self._refresh_stats_drift(force=True)
         self._msg_worker_task = asyncio.create_task(self._message_worker())
         self._periodic_task = asyncio.create_task(self._periodic_message_loop())
         # 心跳 / 弹幕守护 / 凭证热更新：解决「进程活着但已掉线」和「凭证失效后只能重启」
@@ -502,47 +504,78 @@ class LiveRobot:
         return Path(self.config.storage.sqlite_path).parent / "stats_recheck"
 
     def _stats_drift_summary(self) -> dict | None:
-        """当前库的「明细 vs 月度汇总」偏差摘要（`None` = 算不出来）。
+        """**只读缓存**（不跑 SQL）。`None` = 还没算出来 / 算失败了。
 
-        **只算一次**（启动时），之后靠标记文件触发重算。原因：
-        `consistency_report()` 是 4 个全表 GROUP BY，20 万行要几百毫秒；
-        放进每 15 秒的心跳里会拖慢事件循环，放进 `/api/rooms` 会把
-        房间列表从 20ms 拖到几秒。
+        这个方法是给 `write_heartbeat()`（同步、每 15 秒）用的，所以它必须
+        **绝对不碰数据库**：`stats_drift_summary()` 要 4 个全表 GROUP BY，
+        20 万行实测 300 ms；在心跳里同步跑就是每 15 秒卡住整个事件循环 ——
+        exe（冻结）模式下 WebUI 和**所有房间**的机器人共用这一个循环，
+        用户会看到「所有房间一起卡一下」。
 
-        这个字段解决的是「用户不知道自己的统计汇总已经坏了」：
-        真实库 1946287911 实测明细 354 事件 / 汇总只有 254 —— 少了 100 个事件
-        （599 件礼物），而用户看到的月度统计就是那 254。他不点「统计自检」
-        永远发现不了。
+        真正的计算在 `_refresh_stats_drift()` 里（`asyncio.to_thread`）。
+        """
+        return getattr(self, "_stats_drift_cache", None)
+
+    def _open_drift_store(self):
+        """给偏差摘要开一个**该线程专属**的只读连接（见 `_refresh_stats_drift`）。
+
+        单独抽成方法是为了让自检脚本能换成一个纯 Python 的假对象 ——
+        否则测试里要么跨线程用 sqlite（必炸），要么真的去开库。
+        """
+        from app.storage import StatsStore
+        return StatsStore(self.config.storage.sqlite_path)
+
+    async def _refresh_stats_drift(self, force: bool = False) -> None:
+        """算一次偏差摘要（线程里），或在标记文件出现后重算。
+
+        三种触发：
+          - 启动 → `force=True` 算一次
+          - WebUI 修完统计（`stats_repair`）→ 它写 `stats_recheck` 标记
+          - 算失败过 → 冷却 `_STATS_DRIFT_RETRY_SECONDS` 后再试
         """
         marker = self._stats_recheck_path()
         try:
             if marker.exists():
                 marker.unlink(missing_ok=True)
                 self._stats_drift_cache = None
+                force = True
         except OSError:
             pass
-        cached = getattr(self, "_stats_drift_cache", None)
-        if cached is not None:
-            return cached
-
-        # **失败也要冷却**：`write_heartbeat` 每 15 秒调一次，库坏了/表缺列时
-        # 每 15 秒打一条 WARNING 就是刷屏（一天 5760 条），用户根本不会看，
-        # 而且真要紧的日志会被淹掉。这和 `_unknown_gift_like` / `_bg_restarts`
-        # 是同一类错误：**报警要看「最近还在发生吗」，且不能无限重复吵**。
+        if not force and getattr(self, "_stats_drift_cache", None) is not None:
+            return
         now = time.time()
         if now < getattr(self, "_stats_drift_retry_at", 0.0):
-            return None
+            return
+        def _compute() -> dict:
+            # **必须在线程里开自己的连接**，不能直接用 `self.store`：
+            # `sqlite3.connect()` 默认 `check_same_thread=True`，主线程建的连接
+            # 在别的线程里用会直接抛
+            #   `SQLite objects created in a thread can only be used in that same thread`
+            # （实测：偏差摘要永远算不出来，只是日志里一句 warning）。
+            # 这个库是只读查询，独立连接最省事（WAL 下并发读不受影响）。
+            st = self._open_drift_store()
+            try:
+                return st.stats_drift_summary()
+            finally:
+                try:
+                    st.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
         try:
-            self._stats_drift_cache = self.store.stats_drift_summary()
+            # **必须在线程里**：它是全表 GROUP BY，在事件循环里跑会卡住
+            # 所有房间（见 `_stats_drift_summary` 的说明）。
+            self._stats_drift_cache = await asyncio.to_thread(_compute)
             self._stats_drift_retry_at = 0.0
-            return self._stats_drift_cache
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            # 库坏了 / 表缺列：不能影响房间运行，只是少了这个诊断而已
+            # 库坏了 / 表缺列：不能影响房间运行，只是少了这个诊断而已。
+            # 失败也要冷却，否则每 15 秒一条、一天 5760 条，把要紧的日志淹掉。
             self._stats_drift_retry_at = now + _STATS_DRIFT_RETRY_SECONDS
             self.logger.warning(
                 "统计偏差摘要计算失败（%ds 内不再重试）：%s",
                 _STATS_DRIFT_RETRY_SECONDS, exc)
-            return None
 
     def write_heartbeat(self, phase: str = "running") -> None:
         payload = {
@@ -596,7 +629,7 @@ class LiveRobot:
             "gift_dropped_dup": getattr(self, "_dropped_gift_dup", 0),
             # 「明细 vs 月度汇总」的偏差摘要（启动时算一次，修完统计后重算）。
             # 不写进心跳的话，用户只能靠「点统计自检」自己发现汇总已经坏了。
-            "stats_drift": self._stats_drift_summary(),
+            "stats_drift": self._stats_drift_summary(),   # 只读缓存，不跑 SQL
             "gift_dropped_no_uname": getattr(self, "_dropped_gift_no_uname", 0),
             # 近期收到的事件类型（Top 12）：排查「收不到礼物」时第一时间看这个
             "event_types": dict(sorted(
@@ -696,6 +729,9 @@ class LiveRobot:
             # 以前 `self.config` 是构造时的快照、永不重读 —— 用户必须点「重启」
             # 才生效，而界面上没有任何提示（用户原话「改了设置都没用」）。
             self._maybe_reload_config()
+            # 顺带看一眼 `stats_recheck` 标记（缓存热时只有一次 stat 调用）。
+            # 修完统计后卡片上的横幅靠它自己消失。
+            await self._refresh_stats_drift()
             self.write_heartbeat()
             ticks += 1
             # 每 40 个心跳（约 10 分钟）打一条事件汇总。

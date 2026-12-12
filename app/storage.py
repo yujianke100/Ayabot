@@ -1310,14 +1310,92 @@ class StatsStore:
             "blindbox_delta": _delta_sum(blind_diff, 4),
         }
 
+    def _monthly_deltas(self) -> list[tuple[str, int, int, int, int, int, int, int, int]]:
+        """按月算「明细 - 汇总」的差，**只扫一遍明细**。
+
+        返回 `[(month, gΔc, gΔn, gΔv, bΔc, bΔn, bΔv, bΔp, ...)]`
+        （礼物 3 维 + 盲盒 4 维；礼物没有盈亏维度，`bΔp` 是盲盒盈亏）。
+
+        **`d LEFT JOIN a` 的方向是有意的**：从明细出发左连汇总，于是
+        「只有汇总、明细已被保留期清掉」的 (month, uid) 自动被排除 —— 那是正常
+        生命周期，不能算成偏差。反过来从汇总出发会把它们全算进来，
+        每个跑过清理的老房间都会显示「汇总多记了 N 件」。
+
+        字段口径与 `consistency_report()` 的 detail/agg 元组**逐项一致**：
+            礼物 c=COUNT(*), n=SUM(gift_num), v=SUM(actual_value)
+                 c=gift_count, n=gift_num_total, v=value_total
+            盲盒 c=SUM(gift_num)（仅 is_blind_box=1）, n=SUM(blind_box_cost), ...
+                 c=blind_box_count, n=cost_total, v=actual_total, p=profit_total
+        """
+        # 一趟扫描同时算礼物和盲盒：盲盒那几列用 CASE 把非盲盒行归零。
+        # 分两趟（一趟礼物一趟盲盒）要扫 200k 行两次，实测慢一倍。
+        sql = """
+            WITH d AS (
+                SELECT month, uid,
+                       COUNT(*)                                      AS gc,
+                       SUM(gift_num)                                 AS gn,
+                       SUM(actual_value)                             AS gv,
+                       SUM(CASE WHEN is_blind_box = 1 THEN gift_num      ELSE 0 END) AS bc,
+                       SUM(CASE WHEN is_blind_box = 1 THEN blind_box_cost ELSE 0 END) AS bn,
+                       SUM(CASE WHEN is_blind_box = 1 THEN actual_value   ELSE 0 END) AS bv,
+                       SUM(CASE WHEN is_blind_box = 1 THEN profit_value   ELSE 0 END) AS bp
+                FROM gift_events WHERE event_type = 'SEND_GIFT'
+                GROUP BY month, uid
+            ), ag AS (
+                SELECT month, uid, gift_count, gift_num_total, value_total
+                FROM monthly_gift_stats
+            ), ab AS (
+                SELECT month, uid, blind_box_count, cost_total, actual_total, profit_total
+                FROM monthly_blindbox_stats
+            )
+            SELECT d.month,
+                   SUM(d.gc - COALESCE(ag.gift_count, 0)),
+                   SUM(d.gn - COALESCE(ag.gift_num_total, 0)),
+                   SUM(d.gv - COALESCE(ag.value_total, 0)),
+                   SUM(CASE WHEN ab.uid IS NULL THEN 0
+                            ELSE d.bc - COALESCE(ab.blind_box_count, 0) END),
+                   SUM(CASE WHEN ab.uid IS NULL THEN 0
+                            ELSE d.bn - COALESCE(ab.cost_total, 0) END),
+                   SUM(CASE WHEN ab.uid IS NULL THEN 0
+                            ELSE d.bv - COALESCE(ab.actual_total, 0) END),
+                   SUM(CASE WHEN ab.uid IS NULL THEN 0
+                            ELSE d.bp - COALESCE(ab.profit_total, 0) END)
+            FROM d
+            LEFT JOIN ag ON ag.month = d.month AND ag.uid = d.uid
+            LEFT JOIN ab ON ab.month = d.month AND ab.uid = d.uid
+            GROUP BY d.month
+        """
+        rows = self._conn.execute(sql).fetchall()
+        return [(str(r[0]),) + tuple(int(x or 0) for x in r[1:]) for r in rows]
+
     def stats_drift_summary(self) -> dict[str, Any]:
         """给心跳用的**紧凑**偏差摘要（不要 per-uid 明细）。
 
-        房间机器人启动时算一次，写进心跳；WebUI 从心跳读，卡片上就能提示
-        「汇总比明细少了 N 件，点「统计自检」修复」。
-        不用每次请求都算（`consistency_report` 是 4 个全表 GROUP BY，
-        20 万行要几百毫秒，把它塞进 `/api/rooms` 会把房间列表拖垮）。
+        房间机器人启动时算一次（在**线程里**，见 `LiveRobot._refresh_stats_drift`），
+        写进心跳；WebUI 从心跳读，卡片上就能提示「汇总比明细少了 N 件」。
+
+        **不能用 `consistency_report(limit=0)`**：那是 4 个全表 GROUP BY 再在
+        Python 里建 per-uid 字典，20 万行实测 694 ms —— 而它是同步调的，
+        会直接卡住事件循环（exe 下所有房间一起哑）。
         """
+        try:
+            rows = self._monthly_deltas()
+        except sqlite3.Error:
+            # 老库缺表/缺列：退回原来的实现（慢但兼容）
+            return self._stats_drift_summary_slow()
+        months = sorted({m for m, *d in rows if any(d)})
+        return {
+            "ok": not months,
+            "gift_missing_events": sum(d[0] for _, *d in rows),
+            "gift_missing_items": sum(d[1] for _, *d in rows),
+            "gift_missing_value": sum(d[2] for _, *d in rows),
+            "blindbox_missing_items": sum(d[3] for _, *d in rows),
+            "months": len(months),
+            "month_list": months[:6],
+        }
+
+    def _stats_drift_summary_slow(self) -> dict[str, Any]:
+        """兼容路径（老库缺表/缺列时用 `consistency_report`）。"""
         rep = self.consistency_report(limit=0)
         gd = rep.get("gift_delta") or [0, 0, 0]
         bd = rep.get("blindbox_delta") or [0, 0, 0, 0]
