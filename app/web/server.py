@@ -1575,8 +1575,23 @@ async def _build_gift_cache() -> None:
             cache_id[gid] = icon
         if name:
             cache_name[name] = icon
-    _GIFT_ICON_CACHE = cache_id
-    _GIFT_NAME_CACHE = cache_name
+    # **解析出来是空的就别碰已有缓存，也别把 `_GIFT_CACHE_BUILT` 置 True。**
+    #
+    # B站 的 `get_gift_config()` 在风控（-352）、灰度改版、返回 `{"code":-352}`
+    # （没有 `list` 键）时一条都进不了循环。以前这里无条件：
+    #     _GIFT_ICON_CACHE = cache_id      # 空 dict → 图标全丢
+    #     _GIFT_CACHE_BUILT = True         # 永不重试 → 只能重启软件
+    # 而价格表有 `if prices:` 保护 → 现象是「金额都对、图标全没」，很容易被当成
+    # 前端问题。用户实际撞上它的方式就是「风控时段打开软件」。
+    if not cache_id and not cache_name and not prices:
+        _GIFT_CACHE_RETRY_AT = time.time() + _GIFT_CACHE_RETRY_SECONDS
+        logger.warning(
+            "get_gift_config 返回的礼物列表是空的（可能是风控/接口改版），"
+            "保留已有礼物缓存，%ds 后重试", _GIFT_CACHE_RETRY_SECONDS)
+        return
+    if cache_id or cache_name:
+        _GIFT_ICON_CACHE = cache_id
+        _GIFT_NAME_CACHE = cache_name
     if prices:
         _GIFT_PRICE_CACHE = prices
         _save_gift_prices_to_disk(prices)
@@ -1588,6 +1603,35 @@ async def _build_gift_cache() -> None:
 async def _ensure_gift_cache() -> None:
     if not _GIFT_CACHE_BUILT and time.time() >= _GIFT_CACHE_RETRY_AT:
         await _build_gift_cache()
+
+
+async def _gift_cache_loop() -> None:
+    """把礼物配置缓存**真的**重试到成功为止。
+
+    以前启动时只有一个 `asyncio.create_task(_build_gift_cache())`，失败后
+    `_build_gift_cache` 很体贴地把重试时间写进 `_GIFT_CACHE_RETRY_AT`
+    （注释里还写着「改成 5 分钟后再试一次」）—— 但**没有任何地方读它**：
+    `_ensure_gift_cache()` 只被遗留接口 `/api/user_gifts` 调用，而前端早就不调了。
+
+    后果：启动那一次网络抖一下 / 撞上风控（`get_gift_config` 超时或空响应），
+    礼物图标和价格表就**整个进程生命周期都缺失**，只能重启软件。用户看到的是
+    「礼物都没图标」，而这和「机器人坏了」长得一模一样。
+
+    这里用最朴素的方式兜住：没建成就按 `_GIFT_CACHE_RETRY_SECONDS` 重试，
+    建成就退出（不再空转）。
+    """
+    while not _GIFT_CACHE_BUILT:
+        # `_GIFT_CACHE_RETRY_SECONDS` 是模块级常量（测试可以压到 0.01 秒验证重试
+        # 真的发生）；只夹一个下限防止有人把它写成 0 导致忙等。
+        await asyncio.sleep(max(float(_GIFT_CACHE_RETRY_SECONDS), 0.01))
+        if _GIFT_CACHE_BUILT:
+            return
+        try:
+            await _build_gift_cache()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("礼物缓存重试失败：%s", exc)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -1793,8 +1837,9 @@ async def _startup():
     # 窗口模式下 stderr 是 devnull，fire-and-forget 任务炸掉就完全无声。
     from app.crashlog import install_loop_exception_handler  # noqa: PLC0415
     install_loop_exception_handler()
-    # 后台加载礼物缓存，不阻塞启动
-    asyncio.create_task(_build_gift_cache())
+    # 后台加载礼物缓存，不阻塞启动。用**重试循环**而不是一次性任务：
+    # 一次性任务失败后没有任何东西会再试，图标/价格表要等重启才恢复。
+    asyncio.create_task(_gift_cache_loop())
     # 后台预热「检查更新」结果（用户打开页面时秒回）
     asyncio.create_task(_warm_update_cache())
     # 启动定期日志清理（后台线程，默认保留 3 天）

@@ -241,7 +241,77 @@ def main() -> int:
     ok("解析命令时把唤醒词传进去",
        "wake_word=self._wake()" in bot_src)
 
-    print("[7] 恢复全局时区（不许把进程留在一个奇怪的状态）")
+    print("[7] 两个房间同时活着（exe 真实形态）：交叉写入各按各的月份")
+    # 上面各节都是「一个房间 + 全局被改掉」。exe 里真实发生的是**两个 LiveRobot
+    # 同时活着**、交叉写各自的库；这一节用两个真实 StatsStore 模拟。
+    tmp2 = Path(tempfile.mkdtemp(prefix="tworoom_"))
+    pair = {}
+    try:
+        for rid, tzname in (("1000000001", "Asia/Shanghai"), ("1000000002", "UTC")):
+            d = tmp2 / "rooms" / rid
+            (d / "data").mkdir(parents=True)
+            (d / "config.yaml").write_text(
+                ROOM_CFG.format(room=rid, tz=tzname), encoding="utf-8")
+            pair[rid] = {"tz": tzname, "db": d / "data" / "bot.db"}
+
+        stores2 = {rid: StatsStore(str(info["db"])) for rid, info in pair.items()}
+        try:
+            for rid, info in pair.items():
+                tzp = stores2[rid]._tz
+                ok(f"房间 {rid}（{info['tz']}）解析到 {tzp}",
+                   tzp is not None and str(tzp) == info["tz"], tzp)
+
+            seq = 0
+            for _ in range(10):                      # 交替写，两个 Bot 同时收到事件
+                for rid in pair:
+                    seq += 1
+                    st = stores2[rid]
+                    mon = datetime.fromtimestamp(TS_EDGE, st._tz).strftime("%Y-%m")
+                    st.record_gift_event(GiftEvent(
+                        ts=TS_EDGE, month=mon, uid=900000 + seq, uname=f"u{seq}",
+                        event_type="SEND_GIFT", gift_name="辣条", gift_num=2,
+                        is_blind_box=0, blind_box_cost=0, actual_value=0,
+                        profit_value=0, raw_json='{"total_coin":200,"num":2}'))
+
+            for rid, info in pair.items():
+                tzp = stores2[rid]._tz
+                mine = datetime.fromtimestamp(TS_EDGE, tzp).strftime("%Y-%m")
+                other = MONTH_UTC if mine == MONTH_SH else MONTH_SH
+                c2 = srv._connect(info["db"])
+                try:
+                    hit = c2.execute(
+                        "SELECT COUNT(*) FROM gift_events WHERE ayabot_month(ts) = ?",
+                        (mine,)).fetchone()[0]
+                    miss = c2.execute(
+                        "SELECT COUNT(*) FROM gift_events WHERE ayabot_month(ts) = ?",
+                        (other,)).fetchone()[0]
+                    # 10 条事件 10 个 uid → 聚合表按 (month, uid) 一行 = 10 行
+                    agg = c2.execute(
+                        "SELECT COUNT(*) FROM monthly_gift_stats WHERE month = ?",
+                        (mine,)).fetchone()[0]
+                    # **没有 GROUP BY 的 COUNT(*) 永远返回一行**（没匹配到就是
+                    # (None, 0)），所以判据是计数为 0，不是「结果为空」。
+                    stray = c2.execute("""
+                        SELECT COUNT(*) FROM monthly_gift_stats m
+                        WHERE m.month NOT IN
+                              (SELECT DISTINCT ayabot_month(ts) FROM gift_events)
+                    """).fetchone()[0]
+                finally:
+                    c2.close()
+                ok(f"房间 {rid}：明细按 {mine} 命中 10 条", hit == 10, hit)
+                ok(f"房间 {rid}：按 {other} 命中 0 条", miss == 0, miss)
+                ok(f"房间 {rid}：聚合表 month={mine} 有 10 行", agg == 10, agg)
+                ok(f"房间 {rid}：没有落错月份的聚合行", stray == 0, stray)
+        finally:
+            for st in stores2.values():
+                try:
+                    st.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
+
+    print("[8] 恢复全局时区（不许把进程留在一个奇怪的状态）")
     tzutil.set_config_timezone("Asia/Shanghai")
     ok("全局时区已复原",
        datetime.fromtimestamp(TS_EDGE, tzutil.get_tz()).strftime("%Y-%m") == MONTH_SH)

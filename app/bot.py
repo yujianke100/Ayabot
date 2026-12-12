@@ -1185,10 +1185,20 @@ class LiveRobot:
         self._danmaku_task = None
 
     def _now_ts(self) -> float:
-        """当前时间戳。单独抽出来是为了让自检脚本能替换时钟
-        （`_periodic_message_loop` 的「到点没到点」判断必须可测，
-        否则只能真的等 30 秒以上才能验证一次）。"""
-        return time.time()
+        """**单调**时钟，只用于「过了多久」的判断（不要当绝对时间戳用）。
+
+        - 单独抽成方法是为了让自检脚本能替换时钟（`_periodic_message_loop`
+          的「到点没到点」判断必须可测，否则只能真等 30 秒以上验证一次）。
+        - **必须是 `time.monotonic()`**，不能是 `time.time()`：后者是墙钟，
+          会被 NTP 校时 / 用户手动改时间 / 系统唤醒后同步往回拨。
+          往回拨 N 秒时 `now - last_send` 变成负数 → 等待时间被算成
+          `interval + N`，于是定时消息和弹幕回复**静默停摆 N 秒**（N 可能是
+          几分钟到几小时），日志里一个字都没有。用户的说法是
+          「机器人有时候好久不说话」。
+        - 绝对时间（写库的 `ts` / `month`）仍然用 `time.time()`，
+          两者不能混用。
+        """
+        return time.monotonic()
 
     async def _periodic_message_loop(self) -> None:
         """定时发送提醒消息（支持多模板随机+时段）。
@@ -1264,7 +1274,7 @@ class LiveRobot:
         # 而这条限制正是防 B站 限流用的 —— 改大了不生效等于配置白填。
         min_interval = max(self.config.rate_limit.send_interval_seconds, 0.1)
         max_retries_per_msg = 3
-        last_sent = 0.0
+        last_sent = 0.0          # 单调时钟（见 `_now_ts` 的说明）
         consecutive_fails = 0
         current_interval = min_interval
         log_counter = 0
@@ -1308,7 +1318,7 @@ class LiveRobot:
                 )
 
             # Wait for rate limit interval
-            wait_s = current_interval - (time.time() - last_sent)
+            wait_s = current_interval - (self._now_ts() - last_sent)
             if wait_s > 0:
                 await asyncio.sleep(wait_s)
 
@@ -1386,7 +1396,7 @@ class LiveRobot:
                             )
                         break
                     else:
-                        last_sent = time.time()
+                        last_sent = self._now_ts()
                         success = True
                         consecutive_fails = 0
                         # Gradually reduce interval back to min after success
