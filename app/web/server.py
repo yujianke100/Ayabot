@@ -1515,19 +1515,16 @@ def _load_gift_prices_from_disk() -> dict[str, tuple[int, str]]:
 def _save_gift_prices_to_disk(prices: dict[str, tuple[int, str]]) -> None:
     try:
         p = _gift_price_file()
-        # 自检模式下不许往仓库里写（与 `process_manager._test_guard_blocks_spawn`
-        # 同一条纪律）。这个文件是**缓存**，丢了会重建；但它是自检污染真实部署的
-        # 真实案例：脚本调 `/api/user_gifts` 会走 `_ensure_gift_cache()`，那一刻
-        # `_ROOMS_BASE_DIR` 若还指着仓库根，就把用户的 data/gift_prices.json 改掉了。
-        if os.environ.get("AYABOT_TEST_GUARD") == "1":
-            try:
-                if p.resolve().parent.parent == _REPO_ROOT:
-                    logger.warning(
-                        "自检模式：拒绝把礼物价格缓存写进仓库（%s）。"
-                        "请把 _ROOMS_BASE_DIR 指到临时目录。", p)
-                    return
-            except OSError:
-                pass
+        # 自检/探针脚本一律不许往仓库里的真实数据目录写。
+        #
+        # 这里以前只认 `AYABOT_TEST_GUARD == "1"`，而那个变量**默认是关的** ——
+        # 于是「直接跑 python scripts/check_xxx.py」这条最常见的排查路径完全没有闸，
+        # 实测把用户的 `data/gift_prices.json`（831 条礼物价格）覆盖成了 2 条
+        # （后来只能从 B站 重新拉完整目录重建）。
+        # `app.testguard` 除了环境变量，还看进程是不是 `check_/probe_/rev_` 脚本。
+        from app.testguard import refuse_real_write  # noqa: PLC0415
+        if refuse_real_write(p, "写礼物价格缓存"):
+            return
         p.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(p, json.dumps(
             {"updated_at": int(time.time()),
@@ -1593,8 +1590,15 @@ async def _build_gift_cache() -> None:
         _GIFT_ICON_CACHE = cache_id
         _GIFT_NAME_CACHE = cache_name
     if prices:
-        _GIFT_PRICE_CACHE = prices
-        _save_gift_prices_to_disk(prices)
+        # **合并，不是替换**。以前是 `_GIFT_PRICE_CACHE = prices` 再整份存盘 ——
+        # 接口这次没返回的老礼物（下架、改名、按分区过滤时只给一部分）
+        # 就会从价格表里**永久消失**，而价格表是录播 XML 导入算金额的唯一依据：
+        # 对应礼物在导入时金额算成 0，用户看到「导入了 N 条但金额是 0」。
+        # 新返回的值优先（B站 调价要能生效），老条目保留。
+        merged = dict(_GIFT_PRICE_CACHE or {})
+        merged.update(prices)
+        _GIFT_PRICE_CACHE = merged
+        _save_gift_prices_to_disk(merged)
     _GIFT_CACHE_BUILT = True
     logger.info("gift cache built: %d by id, %d by name, %d prices",
                 len(cache_id), len(cache_name), len(prices))
@@ -5072,6 +5076,12 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
             restart_age = -1
         if restarts > 0 and (restart_age < 0 or restart_age < 900):
             r["bg_restarts"] = restarts
+        # 「明细 vs 月度汇总」偏差：机器人启动时算一次，写进心跳。
+        # 用户看到的所有月度数字都来自汇总表，而汇总可能早就漏写了一大截
+        # （真实库实测少了 100 个事件 / 599 件礼物），界面上却毫无痕迹。
+        drift = hb.get("stats_drift")
+        if isinstance(drift, dict) and drift.get("ok") is False:
+            r["stats_drift"] = drift
         # 上次崩溃记录
         crash = _read_crash_info(rid)
         if crash:
@@ -5169,6 +5179,23 @@ def _rooms_list_blocking() -> list[dict[str, Any]]:
             r["status_note"] = "运行中（弹幕连接不正常）"
         elif r.get("status") == "running" and r.get("bg_dead"):
             r["status_note"] = "运行中（部分功能已停摆）"
+        elif r.get("stats_drift"):
+            # 放在最后：凭证失效 / 连着坏 / 写不进库都比这个紧急。
+            d = r["stats_drift"]
+            miss = _safe_int(d.get("gift_missing_items") or 0)
+            miss_v = _safe_int(d.get("gift_missing_value") or 0)
+            if miss != 0:
+                word = f"少了 {miss} 件" if miss > 0 else f"多记了 {-miss} 件"
+            elif miss_v != 0:
+                # 件数对得上、只有金额不一样（真实库里就有这种）。
+                # 说「少了 0 件」等于没说。
+                word = (f"金额少了 {miss_v} 电池" if miss_v > 0
+                        else f"金额多记了 {-miss_v} 电池")
+            else:
+                word = ""
+            r["status_note"] = (f"统计汇总与明细不一致（{word}，详见房间详情 → 统计自检）"
+                                if word else
+                                "统计汇总与明细不一致（详见房间详情 → 统计自检）")
     return rooms
 
 
@@ -7406,6 +7433,18 @@ async def api_stats_repair(room_id: str, request: Request):
                 room_id, result.get("rebuilt_months"),
                 (result.get("before") or {}).get("ok"),
                 (result.get("after") or {}).get("ok"))
+    # 让机器人**重算**它的偏差摘要：`_stats_drift_cache` 里还是修之前的值，
+    # 不清掉的话房间卡片会一直挂着「汇总与明细不一致」，用户以为没修好。
+    # 用标记文件而不是直接改内存：机器人可能在不同进程（子进程模式）。
+    try:
+        marker = _room_data_file(room_id, "stats_recheck")
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        # 用原子写：`ident_traversal` 的门禁禁止在 server.py 里出现裸
+        # `.write_text(`（半截文件比没有文件更坏）。这个标记文件虽然只有几字节、
+        # 写坏了也只是「不重算一次」，但纪律要一致。
+        atomic_write_text(marker, str(int(time.time())))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("写 stats_recheck 标记失败（不影响修复结果）：%s", exc)
     return {"ok": True, **result}
 
 
@@ -8948,6 +8987,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
                         <span v-else-if="r.recent_crash"
                               class="px-2 py-0.5 rounded bg-yellow-100 text-yellow-700">
                             ⚠️ 刚发生异常退出（已自动恢复）
+                        </span>
+                        <!-- 「汇总比明细少了一大截」必须写在卡片上：
+                             用户看到的**所有**月度数字都来自汇总表，而汇总可能早就
+                             漏写了一段（真实库实测少 100 个事件 / 599 件礼物）。
+                             以前界面上毫无痕迹，用户只会说「统计功能坏了」。 -->
+                        <span v-if="r.stats_drift"
+                              class="px-2 py-0.5 rounded bg-amber-100 text-amber-700">
+                            📉 统计汇总少记了
+                            {{ r.stats_drift.gift_missing_items > 0
+                                 ? r.stats_drift.gift_missing_items + ' 件'
+                                 : (r.stats_drift.gift_missing_events || '') + ' 条' }}（可修复）
                         </span>
                     </div>
                 </div>

@@ -1277,6 +1277,21 @@ class StatsStore:
         gift_diff = _diff(detail, agg)
         blind_diff = _diff(blind_detail, blind_agg)
         real = [r for r in gift_diff + blind_diff if r["kind"] != "aggregate_only"]
+
+        def _delta_sum(diffs: list[dict[str, Any]], width: int) -> list[int]:
+            """把「真正需要重算」的那些行的 delta 加起来（用户看得懂的量级）。
+
+            `aggregate_only`（只剩汇总、明细已被保留期清掉）不算偏差，排除掉 ——
+            否则老房间会永远显示「少了 N 件」，而那是正常生命周期。
+            """
+            out = [0] * width
+            for r in diffs:
+                if r["kind"] == "aggregate_only":
+                    continue
+                for i, v in enumerate(r["delta"][:width]):
+                    out[i] += int(v)
+            return out
+
         return {
             "ok": not real,
             "gift_mismatch_count": len(gift_diff),
@@ -1287,6 +1302,37 @@ class StatsStore:
             "blindbox_mismatch": blind_diff[:limit],
             # 需要重算的月份（只剩汇总的月份重算也修不了，不列进来）
             "months": sorted({r["month"] for r in real}),
+            # 总量偏差：正数 = 明细比汇总多（汇总少记了），负数 = 汇总多记了。
+            # 礼物： [事件数, 件数, 价值]；盲盒： [件数, 成本, 实际价值, 盈亏]
+            # 这是「统计不对/全是 0」最有说服力的一个数：真实库 1946287911
+            # 实测明细 354 事件 / 聚合只有 254 —— 差了整整 100 个事件。
+            "gift_delta": _delta_sum(gift_diff, 3),
+            "blindbox_delta": _delta_sum(blind_diff, 4),
+        }
+
+    def stats_drift_summary(self) -> dict[str, Any]:
+        """给心跳用的**紧凑**偏差摘要（不要 per-uid 明细）。
+
+        房间机器人启动时算一次，写进心跳；WebUI 从心跳读，卡片上就能提示
+        「汇总比明细少了 N 件，点「统计自检」修复」。
+        不用每次请求都算（`consistency_report` 是 4 个全表 GROUP BY，
+        20 万行要几百毫秒，把它塞进 `/api/rooms` 会把房间列表拖垮）。
+        """
+        rep = self.consistency_report(limit=0)
+        gd = rep.get("gift_delta") or [0, 0, 0]
+        bd = rep.get("blindbox_delta") or [0, 0, 0, 0]
+        months = rep.get("months") or []
+        return {
+            "ok": bool(rep.get("ok")),
+            # 汇总比明细少的**件数**（负数时用绝对值显示「多记了」）
+            "gift_missing_events": int(gd[0]) if len(gd) > 0 else 0,
+            "gift_missing_items": int(gd[1]) if len(gd) > 1 else 0,
+            # 金额（电池）。真实库里就有「事件数和件数都对、只有金额不一样」的库
+            # （1992696442），只看件数会显示「少了 0 件」，等于没说。
+            "gift_missing_value": int(gd[2]) if len(gd) > 2 else 0,
+            "blindbox_missing_items": int(bd[0]) if len(bd) > 0 else 0,
+            "months": len(months),
+            "month_list": months[:6],
         }
 
     def repair_stats(self) -> dict[str, Any]:

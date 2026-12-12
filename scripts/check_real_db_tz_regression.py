@@ -125,6 +125,20 @@ def main() -> int:
                 ok(f"按天分布与改动前一致（{len(d_room)} 天）", d_room == d_glob,
                    f"房间 {d_room} vs 全局 {d_glob}" if d_room != d_glob else "")
 
+                # 偏差摘要的形状（真机数据不硬编码数字，但必须能算出来）
+                drift = store.stats_drift_summary()
+                need = {"ok", "gift_missing_events", "gift_missing_items",
+                        "blindbox_missing_items", "months", "month_list"}
+                ok("stats_drift_summary 字段齐全", need <= set(drift), sorted(drift))
+                ok("ok 是 bool", isinstance(drift["ok"], bool), type(drift["ok"]).__name__)
+                ok("missing_* 都是 int",
+                   all(isinstance(drift[k], int) for k in
+                       ("gift_missing_events", "gift_missing_items",
+                        "blindbox_missing_items", "months")))
+                print(f"       偏差：{'一致' if drift['ok'] else '不一致'}"
+                      f"（少 {drift['gift_missing_events']} 事件 / "
+                      f"{drift['gift_missing_items']} 件，月份 {drift['month_list']}）")
+
                 # 顺带报一下量级，方便人工扫一眼
                 hand = sqlite3.connect(str(db))
                 try:

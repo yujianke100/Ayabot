@@ -47,6 +47,9 @@ _DANMAKU_GUARD_INTERVAL = 60.0
 #: 而守护进程只看「进程活着 + 心跳文件在更新」，于是永远不重启。
 #: 用户看到的正是「机器人开着但什么都不收，点一下重启就好了」。
 _DANMAKU_SILENCE_TIMEOUT = 180.0
+#: 统计偏差摘要算失败后的冷却（秒）。计算是 4 个全表 GROUP BY，
+#: 库坏了时每 15 秒重试一次既没用又会刷屏。
+_STATS_DRIFT_RETRY_SECONDS = 600
 # 后台任务（发消息/定时消息/心跳/凭证）巡检间隔（秒）
 _BG_GUARD_INTERVAL = 30.0
 # 以 uid 为键的内存表上限。机器人要连续跑几个月，这些表不清就会一直涨：
@@ -430,6 +433,8 @@ class LiveRobot:
         )
         self._poll_counter = 0
         self._is_live = False
+        # 启动时算一次统计偏差（第一个心跳里就带上，用户一打开就能看到）
+        self._stats_drift_summary()
         self._msg_worker_task = asyncio.create_task(self._message_worker())
         self._periodic_task = asyncio.create_task(self._periodic_message_loop())
         # 心跳 / 弹幕守护 / 凭证热更新：解决「进程活着但已掉线」和「凭证失效后只能重启」
@@ -492,6 +497,53 @@ class LiveRobot:
     def _status_path(self) -> Path:
         return Path(self.config.storage.sqlite_path).parent / HEARTBEAT_FILE
 
+    def _stats_recheck_path(self) -> Path:
+        """WebUI 修完统计后放这个标记，心跳里看到就重算一次偏差摘要。"""
+        return Path(self.config.storage.sqlite_path).parent / "stats_recheck"
+
+    def _stats_drift_summary(self) -> dict | None:
+        """当前库的「明细 vs 月度汇总」偏差摘要（`None` = 算不出来）。
+
+        **只算一次**（启动时），之后靠标记文件触发重算。原因：
+        `consistency_report()` 是 4 个全表 GROUP BY，20 万行要几百毫秒；
+        放进每 15 秒的心跳里会拖慢事件循环，放进 `/api/rooms` 会把
+        房间列表从 20ms 拖到几秒。
+
+        这个字段解决的是「用户不知道自己的统计汇总已经坏了」：
+        真实库 1946287911 实测明细 354 事件 / 汇总只有 254 —— 少了 100 个事件
+        （599 件礼物），而用户看到的月度统计就是那 254。他不点「统计自检」
+        永远发现不了。
+        """
+        marker = self._stats_recheck_path()
+        try:
+            if marker.exists():
+                marker.unlink(missing_ok=True)
+                self._stats_drift_cache = None
+        except OSError:
+            pass
+        cached = getattr(self, "_stats_drift_cache", None)
+        if cached is not None:
+            return cached
+
+        # **失败也要冷却**：`write_heartbeat` 每 15 秒调一次，库坏了/表缺列时
+        # 每 15 秒打一条 WARNING 就是刷屏（一天 5760 条），用户根本不会看，
+        # 而且真要紧的日志会被淹掉。这和 `_unknown_gift_like` / `_bg_restarts`
+        # 是同一类错误：**报警要看「最近还在发生吗」，且不能无限重复吵**。
+        now = time.time()
+        if now < getattr(self, "_stats_drift_retry_at", 0.0):
+            return None
+        try:
+            self._stats_drift_cache = self.store.stats_drift_summary()
+            self._stats_drift_retry_at = 0.0
+            return self._stats_drift_cache
+        except Exception as exc:  # noqa: BLE001
+            # 库坏了 / 表缺列：不能影响房间运行，只是少了这个诊断而已
+            self._stats_drift_retry_at = now + _STATS_DRIFT_RETRY_SECONDS
+            self.logger.warning(
+                "统计偏差摘要计算失败（%ds 内不再重试）：%s",
+                _STATS_DRIFT_RETRY_SECONDS, exc)
+            return None
+
     def write_heartbeat(self, phase: str = "running") -> None:
         payload = {
             "ts": int(time.time()),
@@ -542,6 +594,9 @@ class LiveRobot:
                 if getattr(self, "_last_gift_decode_fail_ts", 0) else -1
             ),
             "gift_dropped_dup": getattr(self, "_dropped_gift_dup", 0),
+            # 「明细 vs 月度汇总」的偏差摘要（启动时算一次，修完统计后重算）。
+            # 不写进心跳的话，用户只能靠「点统计自检」自己发现汇总已经坏了。
+            "stats_drift": self._stats_drift_summary(),
             "gift_dropped_no_uname": getattr(self, "_dropped_gift_no_uname", 0),
             # 近期收到的事件类型（Top 12）：排查「收不到礼物」时第一时间看这个
             "event_types": dict(sorted(

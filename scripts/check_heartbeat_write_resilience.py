@@ -216,7 +216,15 @@ def s3_failure_counting() -> None:
        any("180" in w for w in warnings), str(warnings[:1]))
     robot.write_heartbeat()
     ok("连续两次 → 计数 2", robot._hb_fail_streak == 2, robot._hb_fail_streak)
-    ok("但 60 秒内不重复吵（限流）", len(warnings) == 1, f"{len(warnings)} 条")
+    # **按内容分类数**，不能数总数：心跳 payload 里现在还有别的诊断字段
+    # （`stats_drift`），它自己失败时也会打一条 WARNING。数总数会把
+    # 「另一条正常工作的诊断」误判成「心跳在刷屏」。
+    hb_warns = [w for w in warnings if "写心跳失败" in w]
+    drift_warns = [w for w in warnings if "统计偏差摘要" in w]
+    ok("但 60 秒内心跳失败不重复吵（限流）", len(hb_warns) == 1, f"{len(hb_warns)} 条")
+    # 统计偏差摘要算失败也必须冷却，否则每 15 秒一条、一天 5760 条
+    ok("统计偏差摘要失败也会冷却（不是每次都吵）",
+       len(drift_warns) <= 1, f"{len(drift_warns)} 条")
 
     # 恢复后计数必须清零
     robot._status_path = lambda: SCRATCH / "bot_status.json"

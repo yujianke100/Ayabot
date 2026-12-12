@@ -206,7 +206,11 @@ def main() -> int:
         print("[9] 结构断言")
         src = (ROOT / "app" / "web" / "server.py").read_text(encoding="utf-8")
         auth_src = (ROOT / "app" / "auth.py").read_text(encoding="utf-8")
-        writes = re.findall(r"\.write_text\(", src)
+        # **必须先剥掉注释再计数**：说明文字里出现 `.write_text(` 也会被
+        # `re.findall` 数进去（本仓库反复踩的同一个坑）。这里只留真正的代码行。
+        code_lines = [ln for ln in src.splitlines()
+                      if not ln.lstrip().startswith("#")]
+        writes = re.findall(r"\.write_text\(", chr(10).join(code_lines))
         ok("server.py 只剩「清空日志」一处裸 write_text", len(writes) == 1, writes)
         ok("账号目录走 _safe_subdir", "_safe_subdir(base, str(uid))" in src)
         ok("非法 uid 会抛而不是拼路径", 'raise ValueError(f"非法账号 uid' in src)
