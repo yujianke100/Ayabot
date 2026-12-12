@@ -201,7 +201,14 @@ def main() -> int:
         ROOM, dates="2026-06-02,2026-06-06"))
     raw_body = getattr(csv_resp, "body", b"")
     body_txt = bytes(raw_body).decode("utf-8", "replace")
-    if not body_txt.startswith("时间"):
+    # **CSV 必须带 UTF-8 BOM**：Windows 上双击用 Excel 打开时，没有 BOM 就按系统 ANSI
+    # 代码页（简中 = GBK）解释，中文全是乱码。断言直接看字节，不看解码结果 ——
+    # `decode("utf-8-sig")` 会把 BOM 悄悄吃掉，看起来和没有一样。
+    ok("导出的 CSV 带 UTF-8 BOM（Excel 打开不乱码）",
+       bytes(raw_body).startswith(bytes([0xEF, 0xBB, 0xBF])),
+       repr(bytes(raw_body)[:3]))
+    plain = body_txt.lstrip(chr(0xFEFF))
+    if not plain.startswith("时间"):
         print("        ↳ 导出返回不是 CSV：", body_txt[:200])
     rows = [ln for ln in body_txt.splitlines()[1:] if ln.strip()]
     ok("导出端点按 dates 精确过滤（2 行）", len(rows) == 2, len(rows))
@@ -213,7 +220,7 @@ def main() -> int:
     except Exception:
         pass
     ok("导出文件名是 ASCII 可编码的", bool(cd) and cd.isascii(), cd)
-    ok("端点 csv 返回 200（不是 JSON 错误）", body_txt.startswith("时间"), body_txt[:80])
+    ok("端点 csv 返回 200（不是 JSON 错误）", plain.startswith("时间"), body_txt[:80])
 
     # ── [7] 结构：前端不许再取 min/max ─────────────────────
     print("[7] 前端结构断言")

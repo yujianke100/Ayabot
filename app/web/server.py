@@ -1594,23 +1594,36 @@ async def _ensure_gift_cache() -> None:
 #  DB
 # ══════════════════════════════════════════════════════════════════
 
-def _day_bounds(date_from: str = "", date_to: str = "") -> tuple[int | None, int | None]:
+def _day_bounds(date_from: str = "", date_to: str = "",
+                tz=None) -> tuple[int | None, int | None]:
     """`YYYY-MM-DD` → 配置时区的 [起, 止] 时间戳（闭区间，空串表示不限）。
 
     日期过滤统一走这个换算，而不是在 SQL 里写 `ayabot_date(ts) >= date(?)`：
     SQLite 调 Python 回调是逐行开销，20 万行要 0.6s，换成 ts 区间只走索引 6ms。
     日期格式不对时抛 ValueError（接口层转 400）。
+
+    `tz` 是**这个房间自己的**时区（`_room_tz(room_id)`）。exe 下一个进程挂多个
+    房间，只读进程全局时区会让窗口整体偏移 —— 实测跨月那几个小时查不到数据，
+    用户看到的是「这个月统计是 0」。
     """
-    lo = tzutil.day_range(date_from)[0] if date_from else None
-    hi = tzutil.day_range(date_to)[1] if date_to else None
+    lo = tzutil.day_range(date_from, tz)[0] if date_from else None
+    hi = tzutil.day_range(date_to, tz)[1] if date_to else None
     return lo, hi
+
+
+def _room_tz(room_id: str):
+    """房间自己的时区（与 `_connect` / `StatsStore` 用同一份推导，带缓存）。"""
+    try:
+        return tzutil.tz_for_db_path(_room_db_path(room_id))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 #: 多选日期的上限（防止一长串 dates= 参数生成几千个 SQL OR 子句）。
 _MAX_DATE_SELECTIONS = 400
 
 
-def _parse_dates_param(dates: str) -> list[tuple[int, int]] | None:
+def _parse_dates_param(dates: str, tz=None) -> list[tuple[int, int]] | None:
     """`dates=2026-06-01,2026-06-05` → 若干 ts 闭区间（None = 没指定）。
 
     **多选日期绝不能取 min/max**。只勾 1 号和 5 号时取 min/max 会连带处理
@@ -1626,10 +1639,10 @@ def _parse_dates_param(dates: str) -> list[tuple[int, int]] | None:
     if len(items) > _MAX_DATE_SELECTIONS:
         raise tzutil.BadDateError(
             f"一次最多选择 {_MAX_DATE_SELECTIONS} 个日期（收到 {len(items)} 个）")
-    return _dates_to_ranges(items)
+    return _dates_to_ranges(items, tz)
 
 
-def _dates_to_ranges(dates: list[str]) -> list[tuple[int, int]] | None:
+def _dates_to_ranges(dates: list[str], tz=None) -> list[tuple[int, int]] | None:
     """把一串 `YYYY-MM-DD` 合并成若干**连续**的 ts 闭区间。
 
     导出页支持多选日期（用户可以只勾 1 号和 5 号）。以前前端把选中的日期
@@ -1650,7 +1663,7 @@ def _dates_to_ranges(dates: list[str]) -> list[tuple[int, int]] | None:
         if not text:
             continue
         try:
-            lo, hi = _day_bounds(text, text)
+            lo, hi = _day_bounds(text, text, tz)
             day = _dt.date.fromisoformat(text[:10])
         except ValueError:
             continue          # 格式不对的日期跳过，不要整份导出失败
@@ -1684,7 +1697,10 @@ def _connect(db_path: str | Path) -> sqlite3.Connection:
 
     guard_db_path(db_path)
     conn = sqlite3.connect(str(db_path))
-    tzutil.install_sqlite_functions(conn)
+    # 时区**钉在这个连接上**（取库所属房间的 config.yaml），不读进程全局：
+    # 同一进程里另一个房间改了全局时区，这里的 ayabot_date()/ayabot_month()
+    # 就会整体偏移，跨月那几个小时的数据在「按月统计」里查不到。
+    tzutil.install_sqlite_functions(conn, tzutil.tz_for_db_path(db_path))
     return conn
 
 
@@ -6403,7 +6419,7 @@ def _room_ranking_blocking(room_id: str, rStart: str, rEnd: str, rType: str) -> 
         # 日期过滤换算成 ts 区间：按配置时区算，而且能用 ts 索引
         # （直接写 ayabot_date(ts) 是逐行回调 Python，20 万行 0.6s vs 6ms）
         try:
-            lo, hi = _day_bounds(rStart, rEnd)
+            lo, hi = _day_bounds(rStart, rEnd, _room_tz(room_id))
         except ValueError:
             return JSONResponse({"error": "日期格式不对，应为 YYYY-MM-DD"}, status_code=400)
         if lo is not None:
@@ -6515,7 +6531,7 @@ def _api_room_user_gifts_blocking(room_id: str, uid: int = 0, date: str = "", gi
             FROM gift_events
             WHERE uid = ? AND ts >= ? AND ts <= ? AND event_type = 'SEND_GIFT'{where_extra}
             ORDER BY ts
-        """, (uid, *_day_bounds(date, date)))
+        """, (uid, *_day_bounds(date, date, _room_tz(room_id))))
         rows = cur.fetchall()
         conn.close()
 
@@ -6725,7 +6741,7 @@ def _export_all_blocking(
         # 日期过滤换算成 ts 区间（配置时区 + 走索引）；格式不对就当没有过滤。
         # `dates` 优先：导出页支持多选**不相邻**的日期，取 min/max 会把中间的
         # 日子一起导出来（用户只勾 1 号和 5 号，却拿到 1、2、3、5 号四天的数据）。
-        ranges = _dates_to_ranges(dates) if dates else None
+        ranges = _dates_to_ranges(dates, tzutil.tz_for_db_path(db_path)) if dates else None
         if ranges:
             ors = []
             for lo, hi in ranges:
@@ -6738,7 +6754,7 @@ def _export_all_blocking(
             # 书签里留着旧值）时，接口返回 200 + **整个房间的全部记录**，
             # 页面上却写着「按所选日期导出」。导出是一次性动作，多给的这批数据
             # 用户不会发现，也不会去核对。现在让 BadDateError 冒上去 → 400。
-            lo, hi = _day_bounds(date_from, date_to)
+            lo, hi = _day_bounds(date_from, date_to, tzutil.tz_for_db_path(db_path))
             if lo is not None:
                 conditions.append("ts >= ?")
                 params.append(lo)
@@ -7380,7 +7396,7 @@ def _delete_old_blocking(db_path: Path, date_str: str, data_type: str) -> dict:
     # 截止点：所选日期当天 00:00（严格早于这一天）。
     # 礼物、上舰、弹幕三处必须用**同一个**截止点，以前弹幕那行还单独写了一遍
     # `day_range(...)[1] + 1`，改一处漏一处就会让「礼物删到 X 之前、弹幕删到 X 当天」。
-    cutoff_ts = tzutil.day_range(date_str)[0]
+    cutoff_ts = tzutil.day_range(date_str, tzutil.tz_for_db_path(db_path))[0]
     if data_type in ("gift", "all"):
         # 以前这里用的是 UTC 日期（date(ts,'unixepoch')），而弹幕用的是 localtime，
         # 在东八区会差 8 小时：删「某日之前」时把当天凌晨到早上 8 点的数据一起删掉。
@@ -7564,11 +7580,18 @@ def _danmaku_export_blocking(db_path: Path, date_from: str, date_to: str,
         except Exception:  # noqa: BLE001
             pass
     buf = io.StringIO()
+    # **必须写 UTF-8 BOM**。Excel（Windows 上双击打开 CSV 的默认程序）在没有 BOM 时
+    # 按系统 ANSI 代码页（简中 = GBK）解释文件，于是「时间 / 用户 / 昵称」全是乱码 ——
+    # 用户看到的是「导出的表格打开是乱码」，而我们这边怎么看都是正常的 UTF-8。
+    # BOM 让 Excel 认出 UTF-8；其它工具（Numbers / LibreOffice / pandas）也会自动跳过它。
+    buf.write("\ufeff")
     w = csv.writer(buf)
     w.writerow(["时间", "用户", "UID", "内容"])
+    # 时间按**这个房间**的时区呈现：进程全局时区会被同进程里另一个房间覆盖
+    # （exe 下所有房间共用一个进程），否则导出的时间和界面上看到的差几个小时。
+    tz = tzutil.tz_for_db_path(db_path) or tzutil.get_tz()
     for r in rows:
-        # 导出时间按配置时区呈现，和界面上看到的日期一致
-        ts = (datetime.datetime.fromtimestamp(r["ts"], tzutil.get_tz())
+        ts = (datetime.datetime.fromtimestamp(r["ts"], tz)
               .strftime("%Y-%m-%d %H:%M:%S")) if r.get("ts") else ""
         w.writerow([ts, _csv_cell(r.get("uname", "")), _csv_cell(r.get("uid", "")),
                     _csv_cell(r.get("content", ""))])
@@ -7629,7 +7652,7 @@ async def api_get_danmaku_log(request: Request, room_id: str = "", limit: int = 
             return {"rows": [], "total": 0}
         return await asyncio.to_thread(
             _danmaku_log_blocking, db_path, limit, offset, date_from, date_to, bool(asc),
-            _parse_dates_param(dates))
+            _parse_dates_param(dates, _room_tz(room_id)))
     except Exception as exc:  # noqa: BLE001
         logger.exception("danmaku_log get failed")
         return _error_response(exc)
@@ -7657,7 +7680,7 @@ async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
     if not db_path.exists():
         return JSONResponse({"error": "没有数据"}, status_code=404)
     try:
-        ranges = _parse_dates_param(dates)
+        ranges = _parse_dates_param(dates, _room_tz(room_id))
         text = await asyncio.to_thread(
             _danmaku_export_blocking, db_path, date_from, date_to, bool(asc), ranges)
         fname = f"danmaku_{_safe_filename_part(room_id)}"
@@ -7703,7 +7726,7 @@ async def api_room_danmaku_clear_dates(room_id: str, date_from: str = "", date_t
     try:
         return await asyncio.to_thread(
             _danmaku_clear_blocking, db_path, date_from, date_to,
-            _parse_dates_param(dates))
+            _parse_dates_param(dates, _room_tz(room_id)))
     except Exception as exc:  # noqa: BLE001
         logger.warning("room %s danmaku clear failed: %s", room_id, exc, exc_info=True)
         return _error_response(exc)

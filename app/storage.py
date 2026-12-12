@@ -57,13 +57,17 @@ class GiftEvent:
     raw_json: str
 
 
-def _date_bounds(date_from: str = "", date_to: str = "") -> tuple[int | None, int | None]:
+def _date_bounds(date_from: str = "", date_to: str = "",
+                 tz=None) -> tuple[int | None, int | None]:
     """把 `YYYY-MM-DD` 的日期区间换成配置时区的 [起, 止] 时间戳（闭区间）。
 
     空串表示该侧不限。日期格式不对时抛 ValueError，让调用方按 400 处理。
+
+    `tz` 是**这个库所属房间**的时区：同一个进程里可能挂着多个不同时区的房间，
+    只读进程全局变量会让查询窗口整体偏移（见 `tzutil.tz_for_db_path`）。
     """
-    lo = tzutil.day_range(date_from)[0] if date_from else None
-    hi = tzutil.day_range(date_to)[1] if date_to else None
+    lo = tzutil.day_range(date_from, tz)[0] if date_from else None
+    hi = tzutil.day_range(date_to, tz)[1] if date_to else None
     return lo, hi
 
 
@@ -85,13 +89,14 @@ def _ranges_where(ranges: list[tuple[int, int]] | None) -> tuple[str, list]:
     return " WHERE (" + " OR ".join(ors) + ")", params
 
 
-def _date_range_where(date_from: str = "", date_to: str = "") -> tuple[str, list]:
+def _date_range_where(date_from: str = "", date_to: str = "",
+                      tz=None) -> tuple[str, list]:
     """生成 ` WHERE ts >= ? AND ts <= ?` 片段 + 参数。
 
     之所以不写成 `ayabot_date(ts) >= ?`：SQLite 里调 Python 回调是逐行开销，
     20 万行要 0.6s（日期区间只走索引是 6ms）。日期口径照样是配置时区。
     """
-    lo, hi = _date_bounds(date_from, date_to)
+    lo, hi = _date_bounds(date_from, date_to, tz)
     clauses, params = [], []
     if lo is not None:
         clauses.append("ts >= ?")
@@ -128,6 +133,13 @@ class StatsStore:
         p = Path(db_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         self._db_path = str(p)
+        # **这个库所属房间的时区**。room 库路径是 rooms/<id>/data/bot.db，
+        # 时区从同级 config.yaml 读（带 mtime 缓存）。读不到返回 None = 用全局。
+        #
+        # 为什么必须按库取：exe 模式下所有房间共用一个进程，全局时区被最后
+        # 启动的房间覆盖，于是 A 房间的 12 月数据在 B 房间（UTC）跑起来之后
+        # 按 ayabot_month(ts) 分组会变成 11 月 —— 用户看到「统计全是 0」。
+        self._tz = tzutil.tz_for_db_path(p)
         self._conn = sqlite3.connect(p)
         # **打开成功之后、建表之前，任何一步都可能抛**（库文件坏了 → PRAGMA 就炸；
         # 磁盘满 → 建索引失败）。以前这里没有兜底：`self._conn` 已经打开，
@@ -143,7 +155,7 @@ class StatsStore:
             self._enable_wal()
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             # SQL 里按天/按月分组要用配置时区，不能用 SQLite 的 localtime（那是系统时区）
-            tzutil.install_sqlite_functions(self._conn)
+            tzutil.install_sqlite_functions(self._conn, self._tz)
             self._create_tables()
         except BaseException:
             try:
@@ -865,7 +877,8 @@ class StatsStore:
         # 日期过滤一律换算成 ts 区间：既按配置时区算，又能用上 ts 索引。
         # 不要在 SQL 里写 ayabot_date(ts) —— 那是逐行回调 Python，20 万行要 0.6s，而区间比较是 6ms。
         # `ranges`（多选日期的非连续区间）优先于 date_from/date_to。
-        where, params = _ranges_where(ranges) if ranges else _date_range_where(date_from, date_to)
+        where, params = (_ranges_where(ranges) if ranges
+                         else _date_range_where(date_from, date_to, self._tz))
         order_dir = "ASC" if asc else "DESC"
         # SQLite 里负数 LIMIT = 不限（实测 LIMIT -1 返回全表），所以必须夹取。
         # `0` 不是「不限」也不是「0 条」，统一按「没指定」处理 → 默认 50。
@@ -895,7 +908,8 @@ class StatsStore:
 
     def get_danmaku_log_count(self, date_from: str = "", date_to: str = "",
                               ranges: list[tuple[int, int]] | None = None) -> int:
-        where, params = _ranges_where(ranges) if ranges else _date_range_where(date_from, date_to)
+        where, params = (_ranges_where(ranges) if ranges
+                         else _date_range_where(date_from, date_to, self._tz))
         row = self._conn.execute(f"SELECT COUNT(*) FROM danmaku_log{where}", params).fetchone()
         return int(row[0]) if row else 0
 
@@ -905,7 +919,7 @@ class StatsStore:
             where, params = _ranges_where(ranges)
             count = self._conn.execute(f"DELETE FROM danmaku_log{where}", params).rowcount
         elif date_from or date_to:
-            where, params = _date_range_where(date_from, date_to)
+            where, params = _date_range_where(date_from, date_to, self._tz)
             count = self._conn.execute(f"DELETE FROM danmaku_log{where}", params).rowcount
         else:
             count = self._conn.execute("DELETE FROM danmaku_log").rowcount
@@ -1079,7 +1093,7 @@ class StatsStore:
         """按时间倒序列出上舰记录。"""
         where = ["1=1"]
         params: list[Any] = []
-        lo, hi = _date_bounds(date_from, date_to)
+        lo, hi = _date_bounds(date_from, date_to, self._tz)
         if lo is not None:
             where.append("ts >= ?")
             params.append(lo)
@@ -1430,7 +1444,7 @@ class StatsStore:
         """上舰数量与价值汇总（value 单位：电池）。"""
         where = ["1=1"]
         params: list[Any] = []
-        lo, hi = _date_bounds(date_from, date_to)
+        lo, hi = _date_bounds(date_from, date_to, self._tz)
         if lo is not None:
             where.append("ts >= ?")
             params.append(lo)

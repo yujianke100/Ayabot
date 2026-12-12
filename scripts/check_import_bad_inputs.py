@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import app.process_manager as _pm_iso
 
-PORT = 18919
+PORT = 19713   # 必须避开 18842+ 的 Hermes bridge 段（实测 18919 被它占过）
 ROOM = "1946287911"
 TOKEN = "xml-bad"
 
@@ -94,6 +94,13 @@ def main() -> int:
             if getattr(server, "started", False):
                 break
             time.sleep(0.1)
+        if not getattr(server, "started", False):
+            # **必须硬失败**：uvicorn bind 失败时（端口被残留进程 / Hermes bridge 占住）
+            # 它不会抛、也不会 stderr 报警，只是 `started` 一直是 False。以前这里
+            # 继续往下跑，于是所有断言打在**那个占着端口的陌生进程**上 ——
+            # 实测拿到 `BadStatusLine` 和一条看起来像产品崩了的 traceback。
+            print(f"FAIL uvicorn 没起来（端口 {PORT} 可能被别的程序占着）")
+            return 1
 
         url = f"http://127.0.0.1:{PORT}/api/rooms/{ROOM}/import/danmaku-xml?dry_run=1"
 

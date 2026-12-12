@@ -107,6 +107,47 @@ def _running_bot_pids() -> set[int]:
         return set()
 
 
+#: 这个端口段被 Hermes 自己的 agent bridge（hermes_bridge.py）动态占用 ——
+#: 实测它拿过 18842 / 18919。自检脚本落在这一段里时，如果 bridge 先占了同一个号，
+#: uvicorn 会静默 bind 失败，脚本却继续拿请求去问**那个陌生进程**
+#: （实测返回 `{"ok":false,...}` 加 `BadStatusLine`，看起来像产品崩了）。
+_HERMES_BRIDGE_BAND = (18842, 19100)
+
+
+def _listening_ports() -> set[int]:
+    """当前处于 LISTENING 的本地 TCP 端口集合（Windows: netstat -ano）。"""
+    ports: set[int] = set()
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True)
+        text = out.stdout.decode("gbk", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ports
+    for line in text.splitlines():
+        if "LISTENING" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 4 or parts[0].upper() not in ("TCP", "TCPV6"):
+            continue
+        try:
+            ports.add(int(parts[1].rsplit(":", 1)[1]))
+        except (ValueError, IndexError):
+            continue
+    return ports
+
+
+def _script_port(path: Path) -> int | None:
+    """从脚本源码里抠出它要 bind 的端口（只认 `PORT = <数字>` 这种直接写法）。"""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        st = line.strip()
+        if st.startswith("PORT = ") and st[7:].strip().isdigit():
+            return int(st[7:].strip())
+    return None
+
+
 def _snapshot_real_state() -> dict[str, str]:
     """记录真实部署文件的指纹：小文件用 sha256，大库用 (size, mtime_ns)。"""
     import hashlib
@@ -188,6 +229,18 @@ def main() -> int:
                 return cp.returncode, (cp.stdout or "") + (cp.stderr or "")
             except subprocess.TimeoutExpired:
                 return 124, f"超时（>{args.timeout}s）"
+
+        # ⓪ 端口预检：端口已经被别的程序占着时，uvicorn 会静默 bind 失败，
+        #    脚本随后把所有断言打在那个陌生人身上 —— 结果是「莫名其妙的 FAIL」，
+        #    更糟的是「假 PASS」。先显式判掉，别让它污染这一轮。
+        _port = _script_port(p)
+        if _port is not None and _port in _listening_ports():
+            results.append((p.stem, "FAIL", 0.0,
+                            f"端口 {_port} 已被其它程序占用（残留进程或 "
+                            f"Hermes bridge 的 {_HERMES_BRIDGE_BAND[0]}+ 段）——"
+                            f"uvicorn 起不来，脚本会去问那个陌生进程"))
+            print(f"  FAIL  {p.stem:34s} 端口 {_port} 被占用")
+            continue
 
         before_one = _snapshot_real_state()
         pids_before_one = _running_bot_pids()

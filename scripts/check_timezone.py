@@ -285,11 +285,23 @@ def main() -> int:
         ok("bot 的今日窗口用 tzutil.day_start_ts", "tzutil.day_start_ts" in src_bot)
         ok("bot 的 _now() 走 tzutil（单一来源）",
            "return tzutil.now()" in src_bot)
-        ok("bot 记录礼物/上舰用配置时区 _now()",
-           'month = _now().strftime("%Y-%m")' in src_bot
-           and 'month=_now().strftime("%Y-%m")' in src_bot)
-        ok("bot 时段规则用配置时区",
-           "h = _now().hour" in src_bot and "now_h = _now().hour" in src_bot)
+        # 写的必须是「配置时区」，而不是系统本地时区。
+        # 调用点从模块级 `_now()` 升级成**实例方法** `self._now()` 之后，字面量断言的
+        # 旧形态（`_now()`）就不匹配了 —— 那是过期红，不是回归。这里两种写法都认，
+        # 但另外补两条结构断言，把「更强的那一半」锁住：
+        #   ① 实例必须真的持有自己的时区（`self._tz`，由 `_parse_tz` 设）；
+        #   ② 时段判断必须把 current_hour 传进去，不许函数内部读进程全局。
+        ok("bot 记录礼物/上舰用配置时区（实例或模块级 _now 均可）",
+           ('self._now().strftime("%Y-%m")' in src_bot
+            or '_now().strftime("%Y-%m")' in src_bot))
+        ok("bot 时段规则用配置时区（小时来自实例）",
+           ("self._now().hour" in src_bot or "_now().hour" in src_bot)
+           and "current_hour=self._now().hour" in src_bot)
+        ok("Bot 实例持有自己的时区（_tz）",
+           "self._tz = _parse_tz(" in src_bot and "def _parse_tz(" in src_bot)
+        ok("时段判断不读进程全局（必须由调用方传 current_hour）",
+           "def _is_in_time_slot(time_start: int, time_end: int, current_hour: int | None = None)"
+           in src_bot)
         src_srv = (ROOT / "app" / "web" / "server.py").read_text(encoding="utf-8")
         # 注释里会提到这句话，所以只看真正的代码行（Python 的 docstring 也排除）
         iso_lines = [ln.strip() for ln in src_srv.splitlines()

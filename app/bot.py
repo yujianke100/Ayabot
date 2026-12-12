@@ -293,7 +293,31 @@ class LiveRobot:
                 pass
         # 根据配置设置时区（影响时段模板匹配）
         set_bot_timezone(config.runtime.timezone)
+        # **这个房间自己的时区**。`set_bot_timezone` 写的是模块级全局，而 exe
+        # 模式下所有房间共用一个进程 —— 后启动的房间会把前面的覆盖掉。
+        # 写库（month / 开播日期 / 时段规则 / 「今日」窗口）必须用自己的时区，
+        # 否则 A 房间（Asia/Shanghai）在 B 房间（UTC）启动后写出来的月份就错了。
+        self._tz = _parse_tz(config.runtime.timezone)
         self.logger.info("bot uid set to %s (config=%s)", self._bot_uid, config.credential.dedeuserid)
+
+    def _wake(self) -> str:
+        """**这个房间**的唤醒词（用它，不要直接用模块级 `_CURRENT_WAKE_WORD`）。
+
+        模块级那个是进程全局，exe 下多房间共用进程时会被别的房间覆盖。
+        """
+        try:
+            return str(getattr(self.config.llm, "wake_word", "") or
+                       _CURRENT_WAKE_WORD)
+        except Exception:  # noqa: BLE001
+            return _CURRENT_WAKE_WORD
+
+    def _now(self) -> datetime:
+        """**这个房间**的当前时间（用它，不要用模块级 `_now()`）。
+
+        模块级 `_now()` 读的是进程全局 `_TZ`，同一进程里多个房间互相覆盖。
+        """
+        tz = getattr(self, "_tz", None)
+        return datetime.now(tz) if tz is not None else _now()
 
     # ── 配置热重载（WebUI 保存 / 手改 config.yaml 之后不用重启） ──────────
 
@@ -358,6 +382,7 @@ class LiveRobot:
         # 副作用：时区 / 唤醒词是模块级全局，必须跟着换
         try:
             set_bot_timezone(new_cfg.runtime.timezone)
+            self._tz = _parse_tz(new_cfg.runtime.timezone)
         except Exception as exc:  # noqa: BLE001
             self.logger.warning("热重载：设置时区失败：%s", exc)
         try:
@@ -1139,7 +1164,7 @@ class LiveRobot:
         self.logger.info("danmaku connecting")
         # 记录开播日期
         try:
-            self.store.record_stream_date(_now().strftime("%Y-%m-%d"))
+            self.store.record_stream_date(self._now().strftime("%Y-%m-%d"))
         except Exception as exc:  # noqa: BLE001
             # 记日期失败不影响收礼物，绝不能让它把刚建好的连接打回去
             self.logger.warning("record_stream_date failed: %s", exc)
@@ -1222,7 +1247,7 @@ class LiveRobot:
             text = None
             if pm_list:
                 # 新版：按时段过滤后随机
-                text = _pick_template_from_list(pm_list, logger=self.logger)
+                text = _pick_template_from_list(pm_list, logger=self.logger, current_hour=self._now().hour)
             if not text and single:
                 text = single
             if not text:
@@ -1439,7 +1464,7 @@ class LiveRobot:
                         # 新版：{template, time_start, time_end}
                         ts = int(raw_tpl.get("time_start", 0))
                         te = int(raw_tpl.get("time_end", 23))
-                        if _is_in_time_slot(ts, te):
+                        if _is_in_time_slot(ts, te, self._now().hour):
                             template = str(raw_tpl.get("template", ""))
                     elif isinstance(raw_tpl, str):
                         # 旧版：直接的模板字符串
@@ -1454,7 +1479,7 @@ class LiveRobot:
                     if gw_list:
                         level_key = {3: "captain", 2: "commander", 1: "governor"}.get(guard_level)
                         if level_key and level_key in gw_list:
-                            template = _pick_template_from_list(gw_list[level_key], uname=uname, logger=self.logger)
+                            template = _pick_template_from_list(gw_list[level_key], uname=uname, logger=self.logger, current_hour=self._now().hour)
                             if template:
                                 self.logger.info("guard welcome from multi-list: level=%s template=%s", level_key, template)
                     # 降级到旧版单模板
@@ -1481,7 +1506,7 @@ class LiveRobot:
                         self.logger.info("honor welcome: uid=%s uname=%s medal_level=%s", uid, uname, honor_medal_level)
                         hw_list = hw.honor_welcome_templates_list
                         if hw_list:
-                            template = _pick_template_from_list(hw_list, uname=uname, logger=self.logger)
+                            template = _pick_template_from_list(hw_list, uname=uname, logger=self.logger, current_hour=self._now().hour)
                         if not template:
                             template = hw.honor_welcome_template
 
@@ -1489,7 +1514,7 @@ class LiveRobot:
             if not template:
                 wl = self.config.features.welcome_templates_list
                 if wl:
-                    template = _pick_template_from_list(wl, uname=uname, logger=self.logger)
+                    template = _pick_template_from_list(wl, uname=uname, logger=self.logger, current_hour=self._now().hour)
 
             # 最后降级到旧版单模板
             if not template:
@@ -1739,7 +1764,7 @@ class LiveRobot:
         actual = blind["actual_value"]
         profit = blind["profit_value"]
 
-        month = _now().strftime("%Y-%m")
+        month = self._now().strftime("%Y-%m")
         event_row = GiftEvent(
             ts=int(now),
             month=month,
@@ -1921,7 +1946,7 @@ class LiveRobot:
             nonlocal recorded
             recorded = self.store.record_guard_event(
                 ts=int(now),
-                month=_now().strftime("%Y-%m"),
+                month=self._now().strftime("%Y-%m"),
                 uid=uid,
                 uname=uname,
                 guard_level=guard_level,
@@ -1997,7 +2022,7 @@ class LiveRobot:
         bl = self.config.features.uid_blacklist
         if bl:
             # 时段规则要按配置时区判断，不能跟系统本地时区走
-            h = _now().hour
+            h = self._now().hour
             for rule in bl:
                 if rule.get("uid") == uid:
                     ts = rule.get("time_start", 0)
@@ -2054,12 +2079,13 @@ class LiveRobot:
                     await self._enqueue_reply(text=rule.reply_template, reply_uid=uid)
                     return
 
-        command = _parse_command(text, allow_bare=self.config.features.allow_bare_commands)
+        command = _parse_command(text, allow_bare=self.config.features.allow_bare_commands,
+                                 wake_word=self._wake())
         if command is None:
             self.logger.debug("danmaku is not command: uid=%s text=%s", uid, text)
 
             # ── AI回复免#触发弹幕开头匹配唤醒词 ──
-            wake = self.config.llm.wake_word or _CURRENT_WAKE_WORD
+            wake = self._wake()
             if self.config.features.llm_bare_trigger and text.startswith(wake):
                 command = ("llm_chat", text[len(wake):].strip())
                 self.logger.debug("bare llm trigger matched: uid=%s text=%s", uid, text)
@@ -2072,7 +2098,8 @@ class LiveRobot:
             # Check keyword-based auto-reply
             kr = self.config.features.keyword_reply
             if kr.enabled and kr.rules:
-                reply = _match_keyword_rule(text, kr.rules, uid=uid)
+                reply = _match_keyword_rule(
+                    text, kr.rules, uid=uid, current_hour=self._now().hour)
                 if reply:
                     now = time.time()
                     last = self._keyword_reply_cooldown_ts.get(uid, 0.0)
@@ -2096,7 +2123,7 @@ class LiveRobot:
 
         if name == "blindbox_me":
             self.logger.info("blindbox stats requested: uid=%s arg=%s", uid, arg)
-            now = _now()
+            now = self._now()
             month_key = now.strftime("%Y-%m")
             if arg:
                 result = self.store.get_user_monthly_blindbox_by_uname(month=month_key, uname=arg)
@@ -2140,7 +2167,7 @@ class LiveRobot:
 
         if name == "today_blindbox":
             self.logger.info("today blindbox stats requested: uid=%s arg=%s", uid, arg)
-            now = _now()
+            now = self._now()
             # 用配置时区算当天窗口。写成 datetime(y,m,d).timestamp() 会被当成系统本地时区，
             # 系统时区与配置不一致时「今日盲盒」统计的窗口会整体偏移。
             from app import tzutil
@@ -2194,11 +2221,11 @@ class LiveRobot:
             cfg = get_llm_config()
             if not cfg.get("enabled") or not cfg.get("api_key"):
                 self.logger.debug("llm not configured, skipping")
-                await self._enqueue_reply(text=_CURRENT_WAKE_WORD + "还没学会说话呢~", reply_uid=uid)
+                await self._enqueue_reply(text=self._wake() + "还没学会说话呢~", reply_uid=uid)
                 return
 
             if not arg:
-                wake = _CURRENT_WAKE_WORD
+                wake = self._wake()
                 await self._enqueue_reply(text=f"想和{wake}说什么？例如 #{wake} <聊天内容>", reply_uid=uid)
                 return
 
@@ -2211,7 +2238,7 @@ class LiveRobot:
                 top_p=float(cfg.get("top_p", 0.9)),
                 max_tokens=int(cfg.get("max_tokens", 150)),
                 system_prompt=cfg.get("system_prompt", "你是ayabot，一个可爱温柔的虚拟主播助手。"),
-                bot_name=_CURRENT_WAKE_WORD,
+                bot_name=self._wake(),
             )
 
             # 对话上下文
@@ -2243,7 +2270,7 @@ class LiveRobot:
 
             if not reply:
                 self.logger.info("llm reply: (empty) -> fallback message")
-                await self._enqueue_reply(text=_CURRENT_WAKE_WORD + "不知道该怎么回答呢~", reply_uid=uid)
+                await self._enqueue_reply(text=self._wake() + "不知道该怎么回答呢~", reply_uid=uid)
                 return
 
             self.logger.info("llm reply: %s", reply)
@@ -2266,7 +2293,7 @@ class LiveRobot:
         if name == "help":
             self.logger.info("help requested: uid=%s", uid)
             await self._enqueue_reply(
-                text=f"#{_CURRENT_WAKE_WORD} #签到 #抽签 #今日盲盒 #本月盲盒 #帮助",
+                text=f"#{self._wake()} #签到 #抽签 #今日盲盒 #本月盲盒 #帮助",
                 reply_uid=uid,
             )
             return
@@ -2779,7 +2806,7 @@ class LiveRobot:
         kf = self.config.features.keyword_filter
         if not kf:
             return text
-        now_h = _now().hour
+        now_h = self._now().hour
         for rule in kf:
             kw = rule.get("keyword", "")
             if not kw:
@@ -3036,6 +3063,16 @@ def _extract_enter_uid_uname(event: dict[str, Any]) -> tuple[int, str]:
 _TZ = ZoneInfo("Asia/Shanghai") if ZoneInfo else None  # type: ignore[misc]
 
 
+def _parse_tz(tz_name: str):
+    """时区名 → tzinfo（非法/为空返回 None，调用方退回本地时间）。"""
+    if not ZoneInfo:
+        return None
+    try:
+        return ZoneInfo(str(tz_name))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def set_bot_timezone(tz_name: str) -> None:
     """设置 Bot 运行时使用的时区（从 config.runtime.timezone 读取）。
 
@@ -3083,6 +3120,7 @@ def _pick_template_from_list(
     uid: int = 0,
     guard_level: int = 0,
     logger: Any = None,
+    current_hour: int | None = None,
 ) -> str | None:
     """从模板列表中随机选择一条当前时段生效的模板。"""
     if not templates_list:
@@ -3092,7 +3130,7 @@ def _pick_template_from_list(
     for t in templates_list:
         ts = int(t.get("time_start", 0))
         te = int(t.get("time_end", 23))
-        if _is_in_time_slot(ts, te):
+        if _is_in_time_slot(ts, te, current_hour):
             valid.append(t.get("text", ""))
     if not valid:
         if logger:
@@ -3431,7 +3469,8 @@ def _parse_danmaku_user_and_text(event: dict[str, Any]) -> Optional[tuple[int, s
     return uid, uname, text.strip(), moderator_hint
 
 
-def _parse_command(text: str, allow_bare: bool = False) -> Optional[tuple[str, str]]:
+def _parse_command(text: str, allow_bare: bool = False,
+                   wake_word: str = "") -> Optional[tuple[str, str]]:
     s = text.strip()
     # Normalize full-width '#'
     if s.startswith("＃"):
@@ -3440,26 +3479,32 @@ def _parse_command(text: str, allow_bare: bool = False) -> Optional[tuple[str, s
     had_hash = s.startswith("#")
 
     # Try matching with the # prefix
-    result = _match_hash_command(s)
+    result = _match_hash_command(s, wake_word)
     if result is not None:
         return result
 
     # Bare mode: also try with # prepended (only if original text didn't have #)
     if allow_bare and not had_hash:
-        return _match_hash_command("#" + s)
+        return _match_hash_command("#" + s, wake_word)
 
     return None
 
 
-def _match_hash_command(s: str) -> Optional[tuple[str, str]]:
-    """匹配 # 开头的指令模式。s 已经是规范化后的字符串。"""
+def _match_hash_command(s: str, wake_word: str = "") -> Optional[tuple[str, str]]:
+    """匹配 # 开头的指令模式。s 已经是规范化后的字符串。
+
+    `wake_word` 必须由调用方传入**这个房间**配置的唤醒词：模块级
+    `_CURRENT_WAKE_WORD` 是进程全局，exe 下所有房间共用一个进程，
+    后启动的房间会把前面的覆盖掉 —— 于是房间 A 配的 `#小A` 不认，
+    反而把 `#小B`（房间 B 的唤醒词）当成自己的 AI 聊天指令。
+    """
     if not s.startswith("#"):
         return None
 
     compact = "".join(s.split()).replace("：", ":")
 
     # Command: #{wake_word} (e.g. #文文)
-    wake = _CURRENT_WAKE_WORD
+    wake = wake_word or _CURRENT_WAKE_WORD
     wake_hash = f"#{wake}"
     if compact == wake_hash or compact.startswith(wake_hash):
         rest = ""
@@ -3539,12 +3584,13 @@ def _set_wake_word(word: str) -> None:
     _CURRENT_WAKE_WORD = word
 
 
-def _match_keyword_rule(text: str, rules: list[KeywordRule], uid: int = 0) -> Optional[str]:
+def _match_keyword_rule(text: str, rules: list[KeywordRule], uid: int = 0,
+                        current_hour: int | None = None) -> Optional[str]:
     for rule in rules:
         if rule.allowed_uids and uid not in rule.allowed_uids:
             continue
         # 检查时段
-        if not _is_in_time_slot(rule.time_start, rule.time_end):
+        if not _is_in_time_slot(rule.time_start, rule.time_end, current_hour):
             continue
         for keyword in rule.keywords:
             if rule.match_mode == "exact":

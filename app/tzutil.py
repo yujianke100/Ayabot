@@ -22,11 +22,17 @@
   不要再写 `localtime`。
 
 时区在进程启动时由配置设定一次（`set_config_timezone`），之后全局只读。
+
+**但一个进程里可能同时有多个不同时区的房间**（exe 模式下所有房间都是同一个
+进程里的 Task）。所以「按房间」的东西不能只读全局：数据库连接用
+`install_sqlite_functions(conn, tz_for_db_path(db))`，日期窗口用
+`day_range(date, tz)`，Bot 写入用自己的 `_tz`。全局只作兜底。
 """
 from __future__ import annotations
 
 import time
 from datetime import datetime, timedelta, tzinfo
+from pathlib import Path
 
 _TZ_NAME = "Asia/Shanghai"
 _TZ: tzinfo | None = None
@@ -98,15 +104,18 @@ class BadDateError(ValueError):
     """
 
 
-def day_range(date_str: str) -> tuple[int, int]:
+def day_range(date_str: str, tz: tzinfo | None = None) -> tuple[int, int]:
     """`YYYY-MM-DD`（按配置时区解释）→ 当天的 [起, 止] 时间戳，闭区间。
+
+    `tz` 给了就用它（房间自己的时区），否则用进程全局的配置时区。见
+    `tz_for_db_path()` 的说明：一个进程里可能同时挂着多个不同时区的房间。
 
     非法日期一律抛 `BadDateError`（`ValueError` 的子类，老的
     `except ValueError` 仍然有效），绝不把 `OverflowError` 漏出去。
     """
     try:
         d = datetime.strptime(str(date_str).strip()[:10], "%Y-%m-%d")
-        tz = get_tz()
+        tz = tz or get_tz()
         start = d.replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=tz)
     except (ValueError, TypeError) as exc:
         raise BadDateError(f"日期 {date_str!r} 不合法，应为 YYYY-MM-DD") from exc
@@ -164,29 +173,94 @@ def period_range(period: str) -> tuple[int, int]:
 
 # ── SQL 函数 ──────────────────────────────────────────────────────
 
-def install_sqlite_functions(conn) -> None:
+def install_sqlite_functions(conn, tz: tzinfo | None = None) -> None:
     """在 sqlite 连接上注册时区函数，供 SQL 里按配置时区分组/过滤。
 
     用法：把 `date(ts, 'unixepoch', 'localtime')` 换成 `ayabot_date(ts)`，
     把 `strftime('%Y-%m', ts, 'unixepoch', 'localtime')` 换成 `ayabot_month(ts)`。
+
+    `tz` 给了就**钉死在这个连接上**（房间自己的时区），不读进程全局变量 ——
+    否则同一进程里的另一个房间改了全局时区，这个房间的查询就会整体偏移。
     """
-    conn.create_function("ayabot_date", 1, _sql_date, deterministic=True)
-    conn.create_function("ayabot_month", 1, _sql_month, deterministic=True)
+    conn.create_function("ayabot_date", 1, _make_sql_fn("%Y-%m-%d", tz), deterministic=True)
+    conn.create_function("ayabot_month", 1, _make_sql_fn("%Y-%m", tz), deterministic=True)
+
+
+def _make_sql_fn(fmt: str, tz: tzinfo | None):
+    """造一个 `ts -> 格式化字符串` 的 SQL 回调，tz 固定在闭包里。"""
+    def _fn(ts) -> str | None:
+        if ts is None:
+            return None
+        try:
+            return datetime.fromtimestamp(int(ts), tz or get_tz()).strftime(fmt)
+        except (ValueError, OSError, OverflowError):
+            return None
+    return _fn
 
 
 def _sql_date(ts) -> str | None:
-    if ts is None:
-        return None
-    try:
-        return datetime.fromtimestamp(int(ts), get_tz()).strftime("%Y-%m-%d")
-    except (ValueError, OSError, OverflowError):
-        return None
+    return _make_sql_fn("%Y-%m-%d", None)(ts)
 
 
 def _sql_month(ts) -> str | None:
-    if ts is None:
-        return None
+    return _make_sql_fn("%Y-%m", None)(ts)
+
+
+def parse_tz(name: str | None) -> tzinfo | None:
+    """`Asia/Shanghai` → tzinfo；名字为空/非法返回 None（调用方退回本地时间）。"""
+    return _load_tz(str(name)) if name else None
+
+
+#: `<rooms>/<id>/config.yaml` → (mtime, tz)。房间数很少，上限只是防手滑。
+_TZ_FOR_DB_CACHE: dict[str, tuple[float, tzinfo | None]] = {}
+_TZ_FOR_DB_CACHE_MAX = 512
+
+
+def tz_for_db_path(db_path) -> tzinfo | None:
+    """从房间数据库路径推出**这个房间自己**的时区。
+
+    路径约定（全项目唯一口径）：`<base>/rooms/<room_id>/data/bot.db`，
+    房间配置在同级 `config.yaml` 的 `runtime.timezone`。
+
+    为什么必须按路径取、不能只信全局：exe（冻结）模式下所有房间机器人都是
+    **同一个进程里的 Task**，`set_config_timezone` 是进程级全局变量，最后一个
+    启动的房间会覆盖其它房间。实测复现（两个房间 A=Asia/Shanghai、B=UTC）：
+
+        礼物发生在 2026-12-01 02:00 +08（= 2026-11-30 18:00 UTC）
+        A 写入 monthly_gift_stats.month = '2026-12'
+        B 启动后 ayabot_month(ts) = '2026-11'
+        → 查 2026-12 的明细命中 **0 条**，用户看到「这个月统计全是 0」
+
+    读不到配置（旧版全局库、非房间路径、配置损坏）返回 None，调用方退回
+    `get_tz()` —— 和改动之前的行为一致，不会把没有房间配置的调用方搞坏。
+    """
     try:
-        return datetime.fromtimestamp(int(ts), get_tz()).strftime("%Y-%m")
-    except (ValueError, OSError, OverflowError):
+        cfg = Path(db_path).parent.parent / "config.yaml"
+    except (TypeError, ValueError):
         return None
+    key = str(cfg)
+    try:
+        mtime = cfg.stat().st_mtime
+    except OSError:
+        return None
+    hit = _TZ_FOR_DB_CACHE.get(key)
+    if hit is not None and hit[0] == mtime:
+        return hit[1]
+    name = ""
+    try:
+        import yaml  # noqa: PLC0415
+        try:
+            from yaml import CSafeLoader as _Loader  # noqa: PLC0415
+        except Exception:  # noqa: BLE001
+            _Loader = yaml.SafeLoader
+        raw = yaml.load(cfg.read_text(encoding="utf-8", errors="replace"), Loader=_Loader)
+        if isinstance(raw, dict):
+            name = str(((raw.get("runtime") or {}) if isinstance(raw.get("runtime"), dict)
+                        else {}).get("timezone") or "")
+    except Exception:  # noqa: BLE001
+        name = ""
+    tz = parse_tz(name)
+    if len(_TZ_FOR_DB_CACHE) > _TZ_FOR_DB_CACHE_MAX:
+        _TZ_FOR_DB_CACHE.clear()      # 只丢缓存，不用它存状态
+    _TZ_FOR_DB_CACHE[key] = (mtime, tz)
+    return tz
