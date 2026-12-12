@@ -389,6 +389,59 @@ rate_limit: {{send_interval_seconds: 3, max_text_len: 20, retry_count: 0}}
            '"stats_recheck"' in bot_src)
         ok("两侧用的是同一个名字",
            '"stats_recheck"' in src and '"stats_recheck"' in bot_src)
+
+        print("[6] 房间**停着**的时候点修复，卡片横幅也必须消失")
+        # 停着的房间没有机器人来消费 `stats_recheck` 标记 —— 只写标记的话
+        # 卡片会永远挂着「统计汇总与明细不一致」，用户以为修复没生效。
+        # 所以 `stats_repair` 成功后还要把新摘要**直接回写心跳**。
+        st4 = StatsStore(str(db))
+        try:
+            for i in range(5):
+                st4.record_gift_event(GiftEvent(
+                    ts=1796061600 + i, month="2026-12", uid=700 + i, uname=f"z{i}",
+                    event_type="SEND_GIFT", gift_name="辣条", gift_num=2,
+                    is_blind_box=0, blind_box_cost=0, actual_value=0,
+                    profit_value=0, raw_json='{"total_coin":200,"num":2}'))
+            # 删掉一行的汇总，制造漂移
+            st4._conn.execute("DELETE FROM monthly_gift_stats WHERE uid = 700")
+            st4._conn.commit()
+            drift_before = st4.stats_drift_summary()
+        finally:
+            st4.close()
+        ok("前置：造出了漂移", drift_before.get("ok") is False, drift_before)
+
+        hb_stopped = {
+            "ts": int(_t.time()) - 3600, "pid": 999999, "phase": "stopped",
+            "room_display_id": int(rid), "live": False,
+            "danmaku_connected": False, "danmaku_task_alive": False,
+            "stats_drift": drift_before,
+        }
+        srv._room_data_file(rid, "bot_status.json").write_text(
+            json.dumps(hb_stopped, ensure_ascii=False), encoding="utf-8")
+        row_before = next((r for r in srv._rooms_list_blocking()
+                           if str(r.get("room_id")) == rid), {})
+        ok("前置：卡片上挂着横幅", bool(row_before.get("stats_drift")),
+           row_before.get("stats_drift"))
+
+        srv._grant_session("repair-tok", "repair", "admin", [])
+
+        class _Req:
+            cookies = {"session": "repair-tok"}
+
+        rep = asyncio.run(srv.api_stats_repair(rid, _Req()))
+        ok("修复返回 ok", rep.get("ok") is True, rep.get("ok"))
+        ok("修复结果带回了新摘要（after_summary）",
+           isinstance(rep.get("after_summary"), dict), type(rep.get("after_summary")).__name__)
+        ok("新摘要说已经一致了", (rep.get("after_summary") or {}).get("ok") is True,
+           rep.get("after_summary"))
+
+        row_after = next((r for r in srv._rooms_list_blocking()
+                          if str(r.get("room_id")) == rid), {})
+        ok("停着的房间修完横幅也消失了（回写了心跳）",
+           not row_after.get("stats_drift"), row_after.get("stats_drift"))
+        ok("status_note 也不再提统计",
+           "统计汇总" not in str(row_after.get("status_note") or ""),
+           row_after.get("status_note"))
     finally:
         tzutil.set_config_timezone("Asia/Shanghai")
         shutil.rmtree(tmp, ignore_errors=True)

@@ -7421,7 +7421,15 @@ async def api_stats_repair(room_id: str, request: Request):
             # 重算会覆盖所有月份的聚合。虽然它是从明细推出来的（理论上可重算），
             # 但一旦重算逻辑本身有 bug，旧值就没了 —— 留一份备份很便宜。
             store.backup_before_destructive("stats_repair")
-            return store.repair_stats()
+            out = store.repair_stats()
+            # 顺手把**修完之后的**偏差摘要带回去：房间可能是**停着的**
+            # （没有机器人在跑），此时 `stats_recheck` 标记没人消费，
+            # 卡片上的「统计汇总与明细不一致」会永远挂着 —— 用户会以为没修好。
+            try:
+                out["after_summary"] = store.stats_drift_summary()
+            except Exception:  # noqa: BLE001
+                out["after_summary"] = None
+            return out
         finally:
             try:
                 store._conn.close()
@@ -7445,6 +7453,20 @@ async def api_stats_repair(room_id: str, request: Request):
         atomic_write_text(marker, str(int(time.time())))
     except Exception as exc:  # noqa: BLE001
         logger.debug("写 stats_recheck 标记失败（不影响修复结果）：%s", exc)
+
+    # **直接改心跳里的 `stats_drift`**：房间停着的时候不会有机器人来消费上面的
+    # 标记，卡片就会一直挂着「汇总与明细不一致」，用户以为修复没生效。
+    # 这里把刚算出来的结果写进去（只动这一个字段，其它字段原样保留）。
+    try:
+        after = result.get("after_summary")
+        hb_path = _room_data_file(room_id, "bot_status.json")
+        if isinstance(after, dict) and hb_path.exists():
+            hb = json.loads(hb_path.read_text(encoding="utf-8"))
+            if isinstance(hb, dict):
+                hb["stats_drift"] = after
+                atomic_write_text(hb_path, json.dumps(hb, ensure_ascii=False))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("回写心跳 stats_drift 失败（不影响修复结果）：%s", exc)
     return {"ok": True, **result}
 
 
