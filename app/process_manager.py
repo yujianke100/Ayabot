@@ -314,12 +314,18 @@ def _write_bot_error(data_dir: Path, exc: BaseException) -> None:
     try:
         import traceback
 
+        # **必须脱敏**：这个文件会被原样显示在 WebUI 的房间卡片上（用户还会
+        # 截图/贴到 issue）。aiohttp 的连接错误会把完整 URL 拼进异常消息，
+        # 而很多 LLM 中转站把密钥写在 URL 路径里（`…/v1/sk-xxx/chat/…`），
+        # 网关的 401 响应也常回显 `Incorrect API key provided: sk-xxx`。
+        from app.redact import redact_text  # noqa: PLC0415
+
         if getattr(exc, "user_facing", False):
-            detail = f"{exc}"[:280]
+            detail = redact_text(exc, limit=280)
         else:
             tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
             tail = " / ".join(ln.strip() for ln in tb.strip().splitlines()[-3:])
-            detail = f"{type(exc).__name__}: {exc} | {tail}"[:280]
+            detail = redact_text(f"{type(exc).__name__}: {exc} | {tail}", limit=280)
         data_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_state(
             data_dir / "bot_error.json",
@@ -336,9 +342,12 @@ def _write_bot_error_reason(data_dir: Path, reason: str) -> None:
     """
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
+        from app.redact import redact_text  # noqa: PLC0415
+
         _atomic_write_state(
             data_dir / "bot_error.json",
-            json.dumps({"ts": int(time.time()), "reason": reason[:400]}, ensure_ascii=False))
+            json.dumps({"ts": int(time.time()),
+                        "reason": redact_text(reason, limit=400)}, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001
         logger.debug("write bot_error reason failed: %s", exc)
 

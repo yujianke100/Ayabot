@@ -47,6 +47,7 @@ from app.config import (ConfigError, DEFAULT_ROOMS_DIR, atomic_write_text, load_
                         norm_path, yaml_load_text)
 from app.danmaku_xml import MAX_XML_BYTES as _MAX_XML_BYTES
 from app.process_manager import start_room, stop_room, restart_room, room_status, clean_room, clean_room_async, set_rooms_base_dir, start_room_async, stop_room_async, restart_room_async, start_periodic_log_cleanup, register_periodic_task, cleanup_all_stale_pidfiles, last_exit_code
+from app.redact import redact_text, redact_url
 from app.version import get_version, get_version_display
 
 _APP_VERSION = get_version_display()
@@ -1213,6 +1214,26 @@ _ALLOWED_IMAGE_SUFFIXES: tuple[str, ...] = (
 )
 #: 单张图片上限：足够覆盖礼物图标/头像，又不会被拿来当文件下载器
 _MAX_PROXY_IMAGE_BYTES = 5 * 1024 * 1024
+#: `/api/proxy_image` 最多跟随几次重定向（每跳都要重新过白名单）
+_MAX_IMAGE_REDIRECTS = 3
+#: 放进响应头之前必须剔掉的控制字符（header 注入防御）
+_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+
+
+#: 放进 `Content-Disposition` 的文件名片段只允许这些字符。
+#: 值可能来自 query（`dates=` 的多选原文、`date_from`），而 **Starlette 不校验
+#: header 里的 CRLF** —— 实测 `raw_headers` 里原样保留，挡不挡全看下游
+#: http 解析器。不能赌，直接白名单。
+_FILENAME_SAFE = re.compile(r"[^0-9A-Za-z._-]+")
+
+
+def _safe_filename_part(value: object, limit: int = 40) -> str:
+    """把一段外部输入变成可以放进响应头的文件名字片段。
+
+    `2026-01-01` → 原样；带引号/换行的 → 全部换成下划线。
+    """
+    text = _FILENAME_SAFE.sub("_", str(value or "")).strip("._")
+    return text[:limit]
 
 #: `/api/rooms/{id}` 或 `/api/rooms/{id}/xxx`
 _ROOM_PATH_RE = re.compile(r"^/api/rooms/([^/]+)(/.*)?$")
@@ -1985,7 +2006,9 @@ def _write_crash_info(room_id: str, reason: str, exit_code: Optional[int] = None
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "ts": int(time.time()),
-            "reason": reason,
+            # 这个文件也会显示在房间卡片上（用户会截图），
+            # 而 reason 可能是「进程已退出：<异常消息>」，异常里可能带 URL。
+            "reason": redact_text(reason, limit=400),
             "exit_code": exit_code,
             "attempts": len(_restart_attempts.get(room_id, [])),
             # paused=True 表示守护进程已放弃自动重启（连续崩溃太频繁），
@@ -2332,8 +2355,14 @@ async def _auth_gate(request: Request, call_next):
             return JSONResponse({"error": "尝试过于频繁，请稍后再试"}, status_code=429)
         return await call_next(request)
 
-    if (path in ("/", "/favicon.ico", "/icon-192.png")
-            or path.startswith("/vendor/")):
+    # 登录页（`tab === 'help'`）里有的是**打赏二维码**，未登录时也要能显示。
+    # 以前这两个不在白名单里，`<img src="/figs/alipay.jpg">` 会拿到一个
+    # 302 + `<script>window.location.href="/"</script>` —— 图片标签拿到的是
+    # HTML，浏览器显示裂图，用户以为「没打包进去 / 文件丢了」。
+    # 它们是不带任何用户数据的两张静态图，公开无风险。
+    _PUBLIC_STATIC = ("/", "/favicon.ico", "/icon-192.png",
+                      "/figs/alipay.jpg", "/figs/wechat.png")
+    if path in _PUBLIC_STATIC or path.startswith("/vendor/"):
         return await call_next(request)
 
     # 全局请求体上限：真正需要大 body 的只有弹幕 XML 导入
@@ -2963,11 +2992,62 @@ def _check_proxy_image_url(url: str) -> str:
     return ""
 
 
+class _ImageFetchError(Exception):
+    """取图失败（带状态码，429 需要外层重试）。"""
+
+    def __init__(self, status: int, msg: str) -> None:
+        super().__init__(msg)
+        self.status = status
+
+
+async def _fetch_image_checked(session, url: str) -> tuple[bytes, str]:
+    """GET 一个图片 URL，**逐跳校验重定向**，返回 (body, content_type)。
+
+    为什么必须自己跟重定向：aiohttp 的 GET 默认 `allow_redirects=True`，
+    而白名单只校验**最初的** URL。白名单域名上的一个开放重定向
+    （或 CDN 的 3xx）就能把请求带到 `http://127.0.0.1:<port>/api/general_config`，
+    内网响应被原样返回给调用方 —— 完整的 SSRF 绕过，而且这个接口对
+    所有已登录用户开放。
+
+    最多 `_MAX_IMAGE_REDIRECTS` 跳，每一跳都跑 `_check_proxy_image_url`。
+    """
+    cur = url
+    for _hop in range(_MAX_IMAGE_REDIRECTS + 1):
+        async with session.get(
+            cur,
+            timeout=aiohttp.ClientTimeout(total=10),
+            headers={"User-Agent": "Mozilla/5.0 Ayabot Proxy"},
+            allow_redirects=False,
+        ) as resp:
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("Location") or ""
+                if not loc:
+                    raise _ImageFetchError(resp.status, f"HTTP {resp.status} 没有 Location")
+                nxt = urllib.parse.urljoin(cur, loc)
+                why = _check_proxy_image_url(nxt)
+                if why:
+                    logger.warning("proxy_image redirect blocked (%s): %s",
+                                   why, redact_url(nxt, limit=200))
+                    raise _ImageFetchError(resp.status, f"重定向被拒绝：{why}")
+                cur = nxt
+                continue
+            if resp.status != 200:
+                raise _ImageFetchError(resp.status, f"HTTP {resp.status}")
+            body = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                body.extend(chunk)
+                if len(body) > _MAX_PROXY_IMAGE_BYTES:
+                    raise _ImageFetchError(
+                        200, f"image too large (> {_MAX_PROXY_IMAGE_BYTES} bytes)")
+            return bytes(body), (resp.content_type or "image/jpeg")
+    raise _ImageFetchError(310, f"重定向次数过多（上限 {_MAX_IMAGE_REDIRECTS}）")
+
+
 @app.get("/api/proxy_image")
 async def api_proxy_image(url: str):
     reason = _check_proxy_image_url(url)
     if reason:
-        logger.warning("proxy_image rejected (%s): %s", reason, url[:200])
+        logger.warning("proxy_image rejected (%s): %s", reason, redact_url(url, limit=200))
         return JSONResponse({"error": f"这个图片地址不被允许（只支持 B站 图床/公开图片站）：{reason}"}, status_code=400)
 
     # 1. 检查磁盘缓存（读盘放线程里：exe 模式下 WebUI 和所有房间共用一条事件循环）
@@ -3003,54 +3083,47 @@ async def api_proxy_image(url: str):
             async with aiohttp.ClientSession() as session:
                 for attempt in range(3):
                     try:
-                        async with session.get(
-                            url,
-                            timeout=aiohttp.ClientTimeout(total=10),
-                            headers={"User-Agent": "Mozilla/5.0 Ayabot Proxy"},
-                        ) as resp:
-                            if resp.status == 429:
-                                wait = 1.0 * (2 ** attempt)
-                                logger.warning(
-                                    "proxy_image 429 for %s, retrying in %.1fs (attempt %d/3)",
-                                    url, wait, attempt + 1,
-                                )
+                        body, ct = await _fetch_image_checked(session, url)
+                    except _ImageFetchError as e:
+                        if e.status == 429:
+                            wait = 1.0 * (2 ** attempt)
+                            logger.warning(
+                                "proxy_image 429 for %s, retrying in %.1fs (attempt %d/3)",
+                                redact_url(url), wait, attempt + 1,
+                            )
+                            if attempt < 2:
                                 await asyncio.sleep(wait)
                                 continue
-                            if resp.status != 200:
-                                raise ValueError(f"HTTP {resp.status}")
-                            # 边读边限长：以前是 resp.read() 全量进内存，
-                            # 一个超大响应就能把进程撑爆（接口还是免登录的）
-                            body = bytearray()
-                            async for chunk in resp.content.iter_chunked(65536):
-                                body.extend(chunk)
-                                if len(body) > _MAX_PROXY_IMAGE_BYTES:
-                                    raise ValueError(
-                                        f"image too large (> {_MAX_PROXY_IMAGE_BYTES} bytes)")
-                            body = bytes(body)
-                            ct = resp.content_type or "image/jpeg"
-                            # 写入磁盘缓存（异步不阻塞）
-                            await asyncio.to_thread(_save_image_cache, url, body)
-                            result = Response(
-                                content=body,
-                                media_type=ct,
-                                headers={
-                                    "Access-Control-Allow-Origin": "*",
-                                    "Cache-Control": "public, max-age=86400",
-                                    "X-Cache": "MISS",
-                                },
-                            )
-                            future.set_result(result)
-                            return result
-                    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                            raise ValueError("429 retry exhausted") from None
+                        raise ValueError(str(e)) from None
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
                         if attempt < 2:
                             await asyncio.sleep(0.5 * (2 ** attempt))
                             continue
                         raise
+                    # 写入磁盘缓存（异步不阻塞）
+                    await asyncio.to_thread(_save_image_cache, url, body)
+                    result = Response(
+                        content=body,
+                        media_type=ct,
+                        headers={
+                            "Access-Control-Allow-Origin": "*",
+                            "Cache-Control": "public, max-age=86400",
+                            "X-Cache": "MISS",
+                        },
+                    )
+                    future.set_result(result)
+                    return result
                 # 重试耗尽
                 raise ValueError("429 retry exhausted")
     except Exception as exc:
-        logger.warning("proxy_image failed for %s: %s", url, exc)
-        result = Response(status_code=302, headers={"Location": url})
+        logger.warning("proxy_image failed for %s: %s", redact_url(url), redact_text(exc))
+        # 302 到原 URL 是「代理失败让浏览器直连」的降级。值是外部输入，
+        # 放进响应头之前必须剔掉控制字符 —— Starlette **不**校验 header 里的
+        # CRLF（实测 raw_headers 里原样保留），等于把 header 注入交给下游
+        # 的 http 解析器去挡，不能这么赌。
+        result = Response(status_code=302,
+                          headers={"Location": _CTRL_CHARS.sub("", str(url))[:2048]})
         future.set_result(result)
         return result
     finally:
@@ -7587,18 +7660,25 @@ async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
         ranges = _parse_dates_param(dates)
         text = await asyncio.to_thread(
             _danmaku_export_blocking, db_path, date_from, date_to, bool(asc), ranges)
-        fname = f"danmaku_{room_id}"
+        fname = f"danmaku_{_safe_filename_part(room_id)}"
         if ranges:
             # **HTTP 头只能放 ISO-8859-1**：这里绝对不能用中文（如「2段选中日期」），
             # 否则 starlette 在拼 Content-Disposition 时抛
             # `'latin-1' codec can't encode characters`，整个导出 500。
             # 用「首日_末日_段数」这种纯 ASCII 形式，信息量一样。
+            #
+            # **`dates` 的原文是用户输入的**：`_dates_to_ranges` 会把非法日期
+            # 静默跳过（`ranges` 里只剩合法的），而这里以前取 `sel[-1]` 的
+            # **原文**拼进响应头 —— 只要有一个合法日期混着一个恶意串，
+            # 就是一个 header 注入（Starlette 不校验 CRLF）。
+            # 一律过 `_safe_filename_part`：只留 `[0-9A-Za-z._-]`。
             sel = [x.strip() for x in str(dates or "").split(",") if x.strip()]
-            head = sel[0] if sel else ""
-            tail = sel[-1] if sel else ""
+            head = _safe_filename_part(sel[0]) if sel else ""
+            tail = _safe_filename_part(sel[-1]) if sel else ""
             fname += f"_{head}_{tail}_{len(ranges)}seg"
         elif date_from or date_to:
-            fname += f"_{date_from or ''}_{date_to or ''}"
+            fname += (f"_{_safe_filename_part(date_from)}"
+                      f"_{_safe_filename_part(date_to)}")
         fname += ".csv"
         return Response(
             content=text,

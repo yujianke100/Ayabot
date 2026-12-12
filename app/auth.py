@@ -11,6 +11,7 @@ from typing import Optional
 
 from bilibili_api import Credential, login_v2
 
+from .redact import redact_text, redact_url
 from .config import AppConfig, HEARTBEAT_FILE, atomic_write_text
 
 # 账号 uid 会拼进文件路径（accounts/<uid>/credential.json），必须先白名单校验。
@@ -102,7 +103,10 @@ class AuthManager:
         self._reason = reason
         payload = {
             "status": status,
-            "reason": reason,
+            # 这个文件的内容会原样显示在 WebUI 的红条上（用户会截图/贴 issue）。
+            # reason 可能是异常消息，而 aiohttp 的连接错误会拼上完整 URL ——
+            # 中转站的密钥就在 URL 路径里。
+            "reason": redact_text(reason, limit=400),
             "account_uid": self.config.account_uid,
             "room_id": str(self.config.room_display_id),
             "ts": int(time.time()),
@@ -603,7 +607,9 @@ class AuthManager:
 
         self.logger.info("qr login started — scan via WebUI → B站账号")
         url = qr_login.get_qrcode_url()
-        self.logger.info("qrcode url: %s", url)
+        # URL 里带 `qrcode_key=`，那是扫码会话凭证：别人拿到就能抢先确认登录。
+        # 日志会被用户贴到 issue 里，必须脱敏（只保留 host/路径）。
+        self.logger.info("qrcode url: %s", redact_url(url))
 
         last_state = None
         while not qr_login.has_done():

@@ -6,6 +6,8 @@ import logging
 import re
 from typing import Any, Optional
 
+from .redact import redact_text, redact_url
+
 import aiohttp
 
 logger = logging.getLogger("bili-live-robot.llm")
@@ -194,14 +196,23 @@ class LLMClient:
                 ) as resp:
                     if resp.status != 200:
                         body = await resp.text()
+                        # **必须脱敏**：很多中转站把密钥写在 URL 路径里
+                        # （`https://relay.com/v1/sk-xxxx/chat/completions`），
+                        # 而网关的错误响应经常原样回显
+                        # `Incorrect API key provided: sk-xxxx`。
+                        # 用户报 bug 时会把 bot.log 贴到 issue 里 —— 不脱敏
+                        # 等于替用户公开密钥。
                         logger.warning(
                             "llm api error: status=%s url=%s body=%s",
-                            resp.status, url, body[:200],
+                            resp.status, redact_url(url), redact_text(body, limit=200),
                         )
                         return None
                     data = await resp.json()
         except Exception as exc:
-            logger.warning("llm api request failed: %s (url=%s)", exc, url)
+            # 异常文案里也可能带 URL（aiohttp 的 ClientConnectorError 会拼上
+            # 完整 host+path，中转站的密钥就在 path 里）。
+            logger.warning("llm api request failed: %s (url=%s)",
+                           redact_text(exc, limit=200), redact_url(url))
             return None
 
         # 解析要单独兜一层：`data` 不一定是 dict（网关 200 + HTML/数组很常见），

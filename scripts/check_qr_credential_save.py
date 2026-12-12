@@ -50,7 +50,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import app.process_manager as _pm_iso
 
-PORT = 18971
+PORT = 18977
 UID = "3706957229722452"
 UID2 = "11111111"
 OLD = {"SESSDATA": "OLD_SESSDATA", "bili_jct": "OLD_JCT", "buvid3": "OLD_BUVID",
