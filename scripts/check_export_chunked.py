@@ -152,6 +152,25 @@ def main() -> int:
         ok("合并确实发生了（明细多于导出条数）", full_total < N_ROWS,
            f"{full_total} < {N_ROWS}")
 
+        print("[1b] 带筛选条件时也要与全量扫一致（params 拼进 LIMIT/OFFSET 不能错位）")
+        # 分块路径把 `select_sql` 和 `params` 拆开再拼 `LIMIT ? OFFSET ?`，
+        # 只要有一处把参数顺序搞错，带筛选的导出就会「静默少几行」。
+        # 三种筛选各验一次：盲盒 / 指定 uid / 指定日期区间（走 OR 分支）。
+        filter_cases: list[tuple[str, str, int, list[str] | None]] = [
+            ("gift_type=blindbox", "blindbox", 0, None),
+            ("uid", "all", 100001, None),
+            ("dates", "all", 0, ["2026-01-01", "2026-01-02"]),
+        ]
+        for label, gtype, fuid, fdates in filter_cases:
+            part, ptot = srv._export_all_blocking(
+                db, "", "", gtype, "ts", fuid, srv._EXPORT_MAX_ROWS, fdates, {})
+            whole, _wtot = srv._export_all_blocking(
+                db, "", "", gtype, "ts", fuid, 0, fdates)
+            ok(f"{label}: 前 N 条一致", part == whole[:srv._EXPORT_MAX_ROWS],
+               f"部分 {len(part)} / 全量 {len(whole)}")
+            ok(f"{label}: total 不小于返回条数", ptot >= len(part),
+               f"{ptot} vs {len(part)}")
+
         print("[2] 提前停的语义要如实回报")
         ok("exact=False（没有全量扫）", info.get("exact") is False, info)
         ok("total 是原始记录条数（不是分块下界 4000）", fast_total == N_ROWS,
@@ -197,7 +216,7 @@ def main() -> int:
            f"{export_sum:.2f} vs {raw_sum:.2f}")
 
         # ── [6] 取数期间并发写入 ───────────────────────────────
-        print("[6] 分块取数期间实时写入：不允许出现重复行（BEGIN 快照）")
+        print("[6] 分块取数期间实时写入：不报错、不重复（烟测）")
         stop = threading.Event()
         written = {"n": 0}
 
