@@ -22,6 +22,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -236,24 +237,47 @@ def _sync_repo(args, token: str) -> int:
 PROTECTED_TAGS = ("latest",)
 
 
-def rotate(token: str, owner: str, repo: str, keep: int) -> None:
+def _version_key(tag: str) -> tuple[int, ...]:
+    """把 tag 里的数字拎出来当排序键：`v1.2.10` 必须排在 `v1.2.9` **之后**。
+
+    **不能用 Gitee 返回的列表顺序。** 它给的是它自己的顺序，不保证新的在前 ——
+    实测 `v1.2.8` 刚传完就被 `versioned[keep:]` 当成「旧的」删掉了，于是
+    `releases/download/v1.2.8/Ayabot-latest.exe` 直接 404。而 `latest` 别名附件
+    还在，所以官网和文档里的固定地址看起来完全正常，只有**包内更新**
+    （它按已知版本号拼 `v<版本>` 那条地址）下不下来。
+    """
+    nums = re.findall(r"\d+", tag or "")
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def rotate(token: str, owner: str, repo: str, keep: int,
+           current_tag: str = "") -> None:
     """删除旧版本的附件，避免超过单仓库 1G 的附件上限。
 
     `PROTECTED_TAGS` 里的发行版**永不参与轮换**，也不占用 keep 名额
     （keep=4 就该保留 4 个真实版本的附件，而不是 3 个 + latest）。
+
+    `current_tag`（本次刚发布的那一版）同样永不参与轮换，也不占 keep 名额：
+    「上传成功但马上被自己删掉」是这套脚本里最坏的失败形态 —— 发版 CI 绿了、
+    文件列表里也曾短暂出现过，只有回读下载才会发现 404。
     """
     code, releases = _req("GET", f"/repos/{owner}/{repo}/releases?per_page=100", token)
     if code != 200 or not isinstance(releases, list):
         print("  （跳过轮换：读不到发行版列表）")
         return
-    protected = {t.lower() for t in PROTECTED_TAGS}
+    protected: set[str] = set(PROTECTED_TAGS)
+    if current_tag:
+        protected.add(current_tag.lower())
     versioned = [
         rel for rel in releases
         if str(rel.get("tag_name") or "").lower() not in protected
     ]
     skipped = len(releases) - len(versioned)
     if skipped:
-        print(f"  （轮换跳过 {skipped} 个受保护发行版：{', '.join(PROTECTED_TAGS)}）")
+        keep_desc = ", ".join(sorted(protected))
+        print(f"  （轮换跳过 {skipped} 个受保护发行版：{keep_desc}）")
+    # 按版本号从新到旧，**不依赖接口返回顺序**
+    versioned.sort(key=lambda rel: _version_key(rel.get("tag_name")), reverse=True)
     for rel in versioned[keep:]:
         for att in list_attachments(token, owner, repo, rel["id"]):
             c, _ = _req(
@@ -453,7 +477,7 @@ def main() -> int:
             )
             _replace_asset(token, args.owner, args.repo, alias, exe)
 
-    rotate(token, args.owner, args.repo, args.keep)
+    rotate(token, args.owner, args.repo, args.keep, current_tag=tag)
     print(f"完成：https://gitee.com/{args.owner}/{args.repo}/releases/download/{tag}/{ASSET_NAME}")
     print(f"固定：https://gitee.com/{args.owner}/{args.repo}/releases/download/latest/{ASSET_NAME}")
 

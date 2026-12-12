@@ -91,6 +91,60 @@ def main() -> int:
     ok("大小写不同的 LATEST 也受保护",
        not any(t.lower() == "latest" for t, _ in deleted), deleted)
 
+    # ── 1b. 轮换**绝不能删刚发布的那一版**（真实事故）──
+    # Gitee 的 /releases 返回顺序不保证「新的在前」。实测 v1.2.8 刚上传完，
+    # `versioned[keep:]` 就把它的附件删了 —— 版本地址 404，而 latest 别名还在，
+    # 所以官网看起来完全正常，只有「包内更新」下不下来。
+    print("[1b] 轮换不能删掉本次刚发布的那一版（按版本号排序，不看接口顺序）")
+    deleted.clear()
+    # 故意按「旧→新」给（和 Gitee 的坏排序一致），并把本次版本 v1.2.8 放在最后
+    asc = [
+        {"id": 11, "tag_name": "v1.2.5"},
+        {"id": 12, "tag_name": "v1.2.6"},
+        {"id": 13, "tag_name": "v1.2.7"},
+        {"id": 14, "tag_name": "v1.2.8"},
+    ]
+
+    def fake_req_asc(method, path, token, *, body=None, files=None, timeout=120):
+        if method == "GET" and "/releases?" in path:
+            return 200, asc
+        if method == "DELETE" and "/attach_files/" in path:
+            rel_id = int(path.split("/releases/")[1].split("/")[0])
+            tag = str(next(r["tag_name"] for r in asc if r["id"] == rel_id))
+            deleted.append((tag, path.rsplit("/", 1)[-1]))
+            return 204, {}
+        return 200, {}
+
+    pg._req = fake_req_asc  # type: ignore[assignment]
+    pg.rotate("tok", "own", "repo", keep=1, current_tag="v1.2.8")
+    tags_deleted = {t for t, _ in deleted}
+    ok("本次发布的 v1.2.8 没被删", "v1.2.8" not in tags_deleted, sorted(tags_deleted))
+    ok("接口按旧→新返回时，保留的是最新的 v1.2.7（删掉更旧的两版）",
+       tags_deleted == {"v1.2.5", "v1.2.6"}, sorted(tags_deleted))
+
+    # v1.2.10 必须比 v1.2.9 新：按字符串排会把它当成「更旧」
+    deleted.clear()
+    asc10 = [{"id": 21 + i, "tag_name": t} for i, t in enumerate(
+        ("v1.2.8", "v1.2.9", "v1.2.10"))]
+
+    def fake_req_10(method, path, token, *, body=None, files=None, timeout=120):
+        if method == "GET" and "/releases?" in path:
+            return 200, asc10
+        if method == "DELETE" and "/attach_files/" in path:
+            rel_id = int(path.split("/releases/")[1].split("/")[0])
+            deleted.append((str(next(r["tag_name"] for r in asc10 if r["id"] == rel_id)), "a"))
+            return 204, {}
+        return 200, {}
+
+    pg._req = fake_req_10  # type: ignore[assignment]
+    # current 设成 v1.2.9，让 v1.2.10 留在轮换池里：数字排序会保留它、删 v1.2.8；
+    # 换成字符串排序就会认为 "v1.2.8" > "v1.2.10"，反而把 v1.2.10 删掉。
+    pg.rotate("tok", "own", "repo", keep=1, current_tag="v1.2.9")
+    ok("v1.2.10 按数字比较是「最新」（字符串排序会误判）",
+       {t for t, _ in deleted} == {"v1.2.8"}, sorted({t for t, _ in deleted}))
+    ok("_version_key 对 v1.2.10 / v1.2.9 的排序正确",
+       pg._version_key("v1.2.10") > pg._version_key("v1.2.9"))
+
     # ── 2. verify_assets ──
     print("[2] 下载地址回读验证")
     tmp = Path(tempfile.mkdtemp(prefix="ayabot_verify_"))

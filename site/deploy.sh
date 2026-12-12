@@ -25,6 +25,15 @@ if [ -z "$ver" ]; then
   echo "（取不到线上版本，退回本地 VERSION=$ver）"
 fi
 size_mb="$(awk -v b="${size_bytes:-0}" 'BEGIN{printf "%.1f", b/1048576}')"
+# GitHub API 取不到时 size_bytes 是空的 —— 以前这里直接落成 0.0，官网首页就写
+# 「最新版 · 0.0 MB」。体积只用于页面展示，不是关键信息：宁可沿用上一次的值，
+# 也不要在 API 抖动时把一个明显错误的数字发出去。
+if [ -z "${size_bytes:-}" ]; then
+  size_mb="$(grep -o '"size_mb"[^,}]*' "$SRC/version.json" 2>/dev/null \
+             | grep -o '[0-9][0-9.]*' | head -1 || true)"
+  size_mb="${size_mb:-0.0}"
+  echo "（取不到资产体积，沿用现有 version.json：${size_mb} MB）"
+fi
 
 cat > "$SRC/version.json" <<EOF
 {
