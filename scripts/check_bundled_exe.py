@@ -73,7 +73,10 @@ EXPECTED_STRINGS = {
                  "_write_waiting_heartbeat", "waiting_login"),
     # v1.2.9: 并发 truncate 串行化（bot.log 里「行首被吃掉」的碎片）
     "app.process_manager": ("_TRUNCATE_LOCK", "truncate_log_file",
-                            "drop_tracked", "_START_VERIFY_SECONDS"),
+                            "drop_tracked", "_START_VERIFY_SECONDS",
+                            # v1.2.10: 启动超时不再谎报「已启动」+ 后台复核给死因
+                            "_UNVERIFIED_START", "_watch_start_result",
+                            "start_verified"),
     # v1.2.5: 新建房间不再依赖根目录模板（多路径查找 + 内置默认值兜底）
     # 第 23 轮：心跳文件名提成共享常量（bot/auth/WebUI 三处共用一个）
     "app.config": ("find_template_config", "write_default_config",
