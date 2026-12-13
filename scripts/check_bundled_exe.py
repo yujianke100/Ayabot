@@ -63,10 +63,17 @@ EXPECTED_STRINGS = {
                        # 第 23 轮：等扫码时不被当僵尸 + 保存失败要 5xx
                        "_room_waiting_login", "配置保存失败",
                        # 第 25 轮：礼物统计记不上时的界面提示
-                       "gift_issue", "gift_dropped_no_uname"),
+                       "gift_issue", "gift_dropped_no_uname",
+                       # v1.2.9: 导出分块（Excel 友好 + 不再整表读进内存）、弹幕导出让出循环
+                       "_iter_export_rows", "_EXPORT_CHUNK_ROWS",
+                       "X-Ayabot-Total-Exact", "X-Ayabot-Total-Raw",
+                       "_danmaku_fetch_page", "_DANMAKU_EXPORT_CHUNK"),
     "app.auth": ("auth_status.json", "needs_login",
                  # 第 23 轮：等扫码期间写心跳，守护进程据此不重启
                  "_write_waiting_heartbeat", "waiting_login"),
+    # v1.2.9: 并发 truncate 串行化（bot.log 里「行首被吃掉」的碎片）
+    "app.process_manager": ("_TRUNCATE_LOCK", "truncate_log_file",
+                            "drop_tracked", "_START_VERIFY_SECONDS"),
     # v1.2.5: 新建房间不再依赖根目录模板（多路径查找 + 内置默认值兜底）
     # 第 23 轮：心跳文件名提成共享常量（bot/auth/WebUI 三处共用一个）
     "app.config": ("find_template_config", "write_default_config",
