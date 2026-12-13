@@ -128,6 +128,7 @@ def main() -> int:
         from app.web import server as srv
 
         srv._ROOMS_BASE_DIR = str(tmp)
+        pm.set_rooms_base_dir(str(tmp))   # 两条记账必须一致（门禁会查）
         srv._ROOM_DB_PATH_CACHE.clear()
         srv._DB_PATH = str(tmp / "data" / "bot.db")
         srv._CONFIG_YAML_PATH = str(tmp / "config.yaml")
