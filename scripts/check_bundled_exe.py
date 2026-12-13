@@ -195,6 +195,19 @@ def main(exe_path: str) -> int:
     return 0
 
 
+def _version_of(path: Path) -> tuple[int, ...]:
+    """从 `Ayabot-v1.2.10.exe` 里取出 `(1, 2, 10)` 当排序键。
+
+    **不能用字典序**：`sorted()` 认为 `v1.2.10 < v1.2.7`（'1' < '7'），于是
+    「取最新的构建产物」会取到 v1.2.9 —— 门禁拿旧包断言新符号，报「缺少
+    _UNVERIFIED_START」这类看起来像代码没打进去的假红（2026-12 实测踩到）。
+    """
+    import re as _re
+
+    nums = _re.findall(r"\d+", path.stem)
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
 def _default_exe() -> str:
     """不给参数时自己找最新的构建产物。
 
@@ -205,7 +218,7 @@ def _default_exe() -> str:
     latest = root / "dist" / "Ayabot-latest.exe"
     if latest.exists():
         return str(latest)
-    built = sorted((root / "dist").glob("Ayabot-v*.exe"))
+    built = sorted((root / "dist").glob("Ayabot-v*.exe"), key=_version_of)
     return str(built[-1]) if built else "dist/Ayabot-latest.exe"
 
 

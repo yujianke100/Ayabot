@@ -34,12 +34,24 @@ EXE_SCRIPTS = {"check_bundled_exe", "check_create_room_exe", "check_exe_e2e"}
 RELEASE_STATE_CHECKS = {"check_update_mirror", "check_release_status"}
 
 
+def _version_of(path: Path) -> tuple[int, ...]:
+    """`Ayabot-v1.2.10.exe` → `(1, 2, 10)`。
+
+    **字典序会挑错包**：`sorted()` 认为 `v1.2.10 < v1.2.7`（'1' < '7'），于是
+    「取最新的构建产物」拿到 v1.2.9 —— 门禁拿旧包断言新符号，报「缺少
+    _UNVERIFIED_START」这种看起来像「代码没打进去」的假红（v1.2.10 实测踩到，
+    单独跑 check_bundled_exe 却是绿的，因为那条路用另一个选择逻辑）。
+    """
+    nums = re.findall(r"\d+", path.stem)
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
 def newest_exe() -> str:
     dist = ROOT / "dist"
     latest = dist / "Ayabot-latest.exe"
     if latest.exists():
         return str(latest)
-    built = sorted(dist.glob("Ayabot-v*.exe"))
+    built = sorted(dist.glob("Ayabot-v*.exe"), key=_version_of)
     return str(built[-1]) if built else ""
 
 
