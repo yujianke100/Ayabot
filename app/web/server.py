@@ -7745,6 +7745,63 @@ def _csv_cell(value: Any) -> Any:
     return text
 
 
+#: 弹幕导出的 CSV 分块行数。CSV 拼接是纯 Python，一次性拼 2 万行实测让事件循环
+#: 停顿 77ms；按 2000 行一块、每块之间 `await asyncio.sleep(0)`，最长停顿降到个位数。
+_DANMAKU_EXPORT_CHUNK = 2000
+#: 弹幕导出一次最多导多少行（和原来的 `limit=1_000_000` 同量级，防止内存被撑爆）。
+_DANMAKU_EXPORT_MAX_ROWS = 1_000_000
+
+
+def _danmaku_fetch_page(db_path: Path, date_from: str, date_to: str,
+                        asc: bool,
+                        ranges: list[tuple[int, int]] | None,
+                        offset: int, page: int) -> list[tuple]:
+    """按 id 顺序取一页弹幕（同步，调用方必须 to_thread）。
+
+    **不用 `StatsStore`**：它的构造要跑建表/迁移，实测 2.88ms/次；分页取 1 万条
+    要 10 次就是 30ms 白花。这里直接用 `_connect`（0.29ms/次）+ 与 storage
+    完全相同的日期过滤口径（复用 `_ranges_where` / `_date_range_where`）。
+
+    **返回元组而不是 dict**：`get_danmaku_log` 会为每行建一个 dict，2 万行是
+    22ms 连续的纯 Python（GIL 一直被占），这正是导出时循环停顿的来源。
+    """
+    from app.storage import _date_range_where, _ranges_where  # noqa: PLC0415
+
+    tz = tzutil.tz_for_db_path(db_path)
+    where, params = (_ranges_where(ranges) if ranges
+                     else _date_range_where(date_from, date_to, tz))
+    order = "ASC" if asc else "DESC"
+    conn = _connect(db_path)
+    try:
+        return conn.execute(
+            f"SELECT ts, uname, uid, content FROM danmaku_log{where} "
+            f"ORDER BY id {order} LIMIT ? OFFSET ?",
+            [*params, max(1, int(page)), max(0, int(offset))],
+        ).fetchall()
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _danmaku_csv_block(rows: list[tuple], tz) -> str:
+    """把一批行拼成 CSV 片段（同步，纯 Python —— 必须切小块丢线程）。
+
+    `rows` 是 `(ts, uname, uid, content)` 元组。
+    """
+    import csv
+    import io
+
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    for r in rows:
+        ts = (datetime.datetime.fromtimestamp(r[0], tz)
+              .strftime("%Y-%m-%d %H:%M:%S")) if r[0] else ""
+        w.writerow([ts, _csv_cell(r[1]), _csv_cell(r[2]), _csv_cell(r[3])])
+    return buf.getvalue()
+
+
 def _danmaku_export_blocking(db_path: Path, date_from: str, date_to: str,
                              asc: bool,
                              ranges: list[tuple[int, int]] | None = None) -> str:
@@ -7870,8 +7927,32 @@ async def api_room_danmaku_export_dates(room_id: str, date_from: str = "",
         return JSONResponse({"error": "没有数据"}, status_code=404)
     try:
         ranges = _parse_dates_param(dates, _room_tz(room_id))
-        text = await asyncio.to_thread(
-            _danmaku_export_blocking, db_path, date_from, date_to, bool(asc), ranges)
+        # 分块拼 CSV：**一次拼完 2 万行会让事件循环停 77ms**（纯 Python 抢 GIL），
+        # 而 exe 下所有房间的机器人共用这个循环 —— 用户的感觉是「点导出，机器人
+        # 卡一下不说话」。取数按页丢线程（每页都是 C 侧 fetchall + 少量元组），
+        # 拼接按 `_DANMAKU_EXPORT_CHUNK` 切块，块之间 `sleep(0)` 把循环还回去。
+        tz = tzutil.tz_for_db_path(db_path) or tzutil.get_tz()
+        import csv as _csv     # 只为了写表头
+        import io as _io
+
+        _hbuf = _io.StringIO()
+        _csv.writer(_hbuf).writerow(["时间", "用户", "UID", "内容"])
+        parts = ["\ufeff", _hbuf.getvalue()]
+        offset = 0
+        exported = 0
+        while exported < _DANMAKU_EXPORT_MAX_ROWS:
+            page = await asyncio.to_thread(
+                _danmaku_fetch_page, db_path, date_from, date_to, bool(asc), ranges,
+                offset, _DANMAKU_EXPORT_CHUNK)
+            if not page:
+                break
+            parts.append(await asyncio.to_thread(_danmaku_csv_block, page, tz))
+            await asyncio.sleep(0)          # 让出事件循环（关键）
+            offset += len(page)
+            exported += len(page)
+            if len(page) < _DANMAKU_EXPORT_CHUNK:
+                break
+        text = "".join(parts)
         fname = f"danmaku_{_safe_filename_part(room_id)}"
         if ranges:
             # **HTTP 头只能放 ISO-8859-1**：这里绝对不能用中文（如「2段选中日期」），
