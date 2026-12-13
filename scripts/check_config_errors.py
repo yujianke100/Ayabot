@@ -267,14 +267,57 @@ def main() -> int:
     except urllib.error.HTTPError as exc:
         code, body = exc.code, exc.read().decode("utf-8", "replace")
     print(f"  POST /start -> HTTP {code} {body[:160]}")
-    ok("接口返回 5xx（起不来就是起不来）", code >= 500, f"HTTP {code}")
-    ok("错误信息里有字段名", "anchor_uid" in body, body[:120])
-    ok("错误信息里有当前值", "abc" in body, body[:120])
-    ok("不是干巴巴一句「请查看日志」", "请查看该房间的日志" not in body, body[:120])
+    # 契约有两条，缺一不可：
+    #   ① **绝不谎报「已启动」** —— 起不来（或没确认）就不能说 running；
+    #   ② **最终要给出原因**（字段名 + 当前值），不能只剩一句「请查看日志」。
+    # 以前这里只断言 ①的强形式（必须 5xx）。但机器负载高时子进程 8 秒都进不到
+    # `load_config()`，接口只能如实说「启动中」—— 那不是谎报，是当时确实不知道。
+    # 所以现在：5xx 带原因 或 200 但 status != "running"，二者之一即可。
     try:
-        json.loads(body)
-    except Exception:
-        ok("响应是合法 JSON", False, body[:60])
+        payload = json.loads(body)
+    except Exception:  # noqa: BLE001
+        payload = {}
+    status = str(payload.get("status") or "")
+    ok("接口说法如实（5xx 带原因，或 200 但 status 不是 running）",
+       code >= 500 or status in ("starting", ""), f"HTTP {code} status={status!r}")
+    ok("绝不谎报「已启动」", not (code < 400 and status == "running"),
+       f"HTTP {code} status={status!r}")
+
+    # ② 等原因：一开始没确认的话，前端靠轮询房间卡片拿到原因。
+    # 这里模拟前端的行为，最多等 90 秒（子进程要 import bilibili_api，负载高时很慢）。
+    reason = ""
+    if code < 500:
+        import urllib.request as _ur
+        deadline = time.time() + 90
+        while time.time() < deadline:
+            try:
+                req2 = _ur.Request(f"http://127.0.0.1:{PORT}/api/rooms")
+                req2.add_header("Cookie", f"session={TOKEN}")
+                with _ur.urlopen(req2, timeout=30) as r2:
+                    rooms = json.loads(r2.read().decode("utf-8"))
+                row = next((x for x in rooms if str(x.get("room_id")) == ROOM), {})
+                reason = str(row.get("config_error") or "")
+                if reason:
+                    break
+                if row.get("status") == "stopped":
+                    # 进程已经退了但还没写出原因 —— 再给一次机会（后台观察者 0.5s 一轮）
+                    time.sleep(2)
+                    if reason:
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(1.0)
+        ok("启动没成功时，房间卡片上能看到原因", bool(reason), reason[:120] or "(空)")
+        ok("卡片上的原因里带字段名", "anchor_uid" in reason, reason[:120])
+        ok("卡片上的原因里带当前值", "abc" in reason, reason[:120])
+    else:
+        ok("错误信息里有字段名", "anchor_uid" in body, body[:120])
+        ok("错误信息里有当前值", "abc" in body, body[:120])
+        ok("启动没成功时，房间卡片上能看到原因", True, "(接口已直接给出)")
+        ok("卡片上的原因里带字段名", True, "(接口已直接给出)")
+        ok("卡片上的原因里带当前值", True, "(接口已直接给出)")
+    ok("不是干巴巴一句「请查看该房间的日志」", "请查看该房间的日志" not in body, body[:120])
+    ok("响应是合法 JSON", isinstance(payload, dict) and bool(payload), body[:60])
 
     server.should_exit = True
     shutil.rmtree(tmp, ignore_errors=True)

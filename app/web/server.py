@@ -5312,6 +5312,16 @@ async def api_start_room(room_id: str):
     _mark_ok = _mark_desired(room_id, True)
     _save_room_states()
     _clear_crash_state(room_id)
+    # **「进程还活着」不等于「启动成功」**。负载高时子进程 8 秒都进不到
+    # `load_config()`，配置写错的房间会被报成「已启动」，几秒后自己变回停止，
+    # 卡片上还没有原因（用户看到的是「点了启动，闪一下又停了」）。
+    # 没看到 `config_ok` 阶段标记就如实说「启动中」，后台观察者会继续确认。
+    from app.process_manager import start_verified  # noqa: PLC0415
+
+    if not start_verified(room_id):
+        return {"ok": True, "status": "starting",
+                "note": "正在启动，尚未确认（配置有问题会在几秒内显示在房间卡片上）",
+                "persist_warning": _persist_warning(room_id, _mark_ok, "启动")}
     return {"ok": True, "status": "running",
             "persist_warning": _persist_warning(room_id, _mark_ok, "启动")}
 

@@ -45,6 +45,11 @@ _inproc_bots: dict[str, tuple[Any, Any, asyncio.Task]] = {}
 # 最近一次子进程退出码（用于向 WebUI 汇报崩溃原因）
 _LAST_EXIT_CODE: dict[str, int] = {}
 
+#: 启动**未经证实**的房间（进程还活着，但在 `_START_VERIFY_MAX` 内没写出
+#: `config_ok` 阶段标记）。`/api/rooms/<id>/start` 靠它决定回「已启动」还是
+#: 「启动中」—— 只凭「进程还活着」就报「已启动」是本项目反复踩的同一个坑。
+_UNVERIFIED_START: set[str] = set()
+
 
 def last_exit_code(room_id: str) -> Optional[int]:
     return _LAST_EXIT_CODE.get(room_id)
@@ -642,6 +647,12 @@ def start_room(room_id: str) -> bool:
     log_path = rooms_dir / "bot.log"
     # 追加前先截断，防止无限增长
     truncate_log_file(log_path)
+    # 这次启动的日志从哪个偏移开始：`_last_error_from_log` 只看之后的字节，
+    # 免得把上一轮失败留下的 ERROR 当成这次的死因报给用户。
+    try:
+        log_offset = log_path.stat().st_size
+    except OSError:
+        log_offset = 0
     try:
         log_fp = log_path.open("a", encoding="utf-8")
     except OSError as exc:
@@ -709,7 +720,8 @@ def start_room(room_id: str) -> bool:
     deadline = time.time() + _START_VERIFY_MAX
     while time.time() < deadline:
         if proc.poll() is not None:
-            reason = _last_error_from_log(log_path) or f"进程启动后立即退出（exit={proc.returncode}）"
+            reason = (_last_error_from_log(log_path, since=log_offset)
+                      or f"进程启动后立即退出（exit={proc.returncode}）")
             _procs.pop(room_id, None)
             _pidfile(room_id).unlink(missing_ok=True)
             _write_bot_error_reason(rooms_dir / "data", reason)
@@ -717,20 +729,76 @@ def start_room(room_id: str) -> bool:
             return False
         if _read_phase_marker(phase_file) == "config_ok":
             logger.info("room %s started, pid=%d（配置已加载）", room_id, proc.pid)
+            _UNVERIFIED_START.discard(room_id)
             return True
         time.sleep(0.1)
+    # 超时 ≠ 成功。机器负载高时（实测跑全量门禁时）子进程 8 秒都进不到
+    # `load_config()`，配置写错的房间会在这里被报成「已启动」，几秒后又自己变回
+    # 停止，而卡片上没有任何原因 —— 用户看到的就是「点了启动，闪一下又停了」。
+    # 现在记下「未确认」，接口如实说「启动中」，并起一个后台观察者继续等结果：
+    # 进程退出就把原因写进 `bot_error.json`，配置读通了就清掉标记。
+    _UNVERIFIED_START.add(room_id)
     logger.warning(
-        "room %s 启动确认超时（%ss 内进程还活着，但没写出阶段标记）—— 按启动成功处理",
-        room_id, _START_VERIFY_MAX)
+        "room %s 启动确认超时（%ss 内进程还活着，但没写出阶段标记）—— 状态记为「启动中」，"
+        "后台继续确认", room_id, _START_VERIFY_MAX)
+    threading.Thread(
+        target=_watch_start_result,
+        args=(room_id, proc, phase_file, rooms_dir, log_path, rooms_dir / "data", log_offset),
+        name=f"start-watch-{room_id}", daemon=True,
+    ).start()
     return True
 
 
+def _watch_start_result(room_id: str, proc, phase_file: Path, rooms_dir: Path,
+                        log_path: Path, data_dir: Path, log_offset: int = 0,
+                        budget: float = 300.0) -> None:
+    """在 HTTP 已经返回「启动中」之后，继续确认这次启动到底成不成。
 
-def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024) -> str:
+    **必须有人接着看**：超时返回后进程可能再过几秒才崩（还在 import 阶段），
+    那时没人写 `bot_error.json`，房间卡片只剩「已停止」四个字，用户拿不到原因。
+    """
+    deadline = time.time() + budget
+    try:
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                reason = (_last_error_from_log(log_path, since=log_offset)
+                          or f"进程启动后立即退出（exit={proc.returncode}）")
+                _write_bot_error_reason(data_dir, reason)
+                _pidfile(room_id).unlink(missing_ok=True)
+                _procs.pop(room_id, None)
+                _UNVERIFIED_START.discard(room_id)
+                logger.error("room %s 启动确认失败（后台复核）：%s", room_id, reason)
+                return
+            if _read_phase_marker(phase_file) == "config_ok":
+                _UNVERIFIED_START.discard(room_id)
+                logger.info("room %s 后台复核确认启动成功", room_id)
+                return
+            time.sleep(0.5)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("start watcher for %s stopped: %s", room_id, exc)
+
+
+def start_verified(room_id: str) -> bool:
+    """这次启动是否已被**证实**（看到 `config_ok` 阶段标记）。
+
+    `/api/rooms/<id>/start` 用它决定回复「已启动」还是「启动中」：
+    只凭「进程还活着」就报「已启动」是本项目反复踩的同一个坑。
+    """
+    return str(room_id) not in _UNVERIFIED_START
+
+
+
+def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024,
+                         since: int = 0) -> str:
     """从 bot.log 尾部取出最后一条 ERROR（给「启动后立即退出」用）。
 
     子进程崩在 `load_config` 里时，bot.log 只有一行可读的 `[ERROR] ...`；
     把那一行返回给用户，比「启动失败，请查看日志」有用得多。
+
+    `since`：**只看这次启动之后写进来的内容**。`truncate_log_file` 只在小文件
+    超限时才真截断，于是上一次失败留下的 `[ERROR] ...` 还躺在文件末尾；新一次
+    启动如果连 ERROR 都没来得及写（解释器层面就死了），这里会把它当成这次的
+    原因报给用户 —— 一句张冠李戴的错，比没有原因更误导。
 
     **没有 `[ERROR]` 行时退回「最后一行非空输出」**。子进程可能有三种死法而
     一行 ERROR 都不留：
@@ -746,10 +814,12 @@ def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024) -> str:
         if not path.exists():
             return ""
         size = path.stat().st_size
+        start = max(int(since or 0), size - max_bytes)
+        if size <= start:
+            return ""
         with path.open("rb") as fh:
-            if size > max_bytes:
-                fh.seek(size - max_bytes)
-            text = fh.read().decode("utf-8", errors="replace")
+            fh.seek(start)
+            text = fh.read(size - start).decode("utf-8", errors="replace")
         lines = text.splitlines()
         for line in reversed(lines):
             if "[ERROR]" in line or "[CRITICAL]" in line:
@@ -778,6 +848,8 @@ def _last_error_from_log(path: Path, max_bytes: int = 64 * 1024) -> str:
 def stop_room(room_id: str) -> bool:
     """停止房间 Bot 子进程。返回 True 表示已停止。"""
     proc = _procs.pop(room_id, None)
+    # 明确停掉之后「启动中」的悬念就没有意义了，别再让 /start 报「启动中」
+    _UNVERIFIED_START.discard(str(room_id))
     pid = _read_pid(room_id)
 
     # 先记下「心跳里的 pid」：trampoline 型解释器（uv venv）下它和 pidfile 的
