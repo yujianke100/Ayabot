@@ -1069,6 +1069,14 @@ _MAX_LOG_DAYS = 3
 _LOG_CLEANUP_INTERVAL = 3600  # 每小时检查一次
 
 
+#: 同一进程内两个 truncate 并发时，「读尾部」和「重写」会互相插队：后写的那份
+#: 不会把文件截到自己的长度，先写那份的尾巴就留下来成了「行首被吃掉」的碎片
+#: （真实日志里见过 `62 [DEBUG] ...`、时间还倒退几分钟）。
+#: 调用点全在同一个进程里（WebUI / 守护 / 清理线程），一把模块级锁就够。
+#: **不要把实现拆成内部函数**：现有自检按函数起点切片取函数体来断言。
+_TRUNCATE_LOCK = threading.Lock()
+
+
 def truncate_log_file(path: Path, max_lines: int = _MAX_LOG_LINES,
                       max_bytes: int = _MAX_LOG_BYTES) -> bool:
     """把日志截断到「最后 max_lines 行」且「不超过 max_bytes」，只读尾部。
@@ -1083,6 +1091,7 @@ def truncate_log_file(path: Path, max_lines: int = _MAX_LOG_LINES,
     """
     if not path.exists():
         return True
+    _TRUNCATE_LOCK.acquire()
     try:
         size = path.stat().st_size
         if size == 0:
@@ -1134,6 +1143,8 @@ def truncate_log_file(path: Path, max_lines: int = _MAX_LOG_LINES,
     except Exception as exc:
         logger.warning("truncate log failed %s: %s", path, exc)
         return False
+    finally:
+        _TRUNCATE_LOCK.release()
 
 
 def cleanup_old_logs(max_days: int = _MAX_LOG_DAYS) -> int:

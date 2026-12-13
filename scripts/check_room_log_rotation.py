@@ -75,6 +75,43 @@ def main() -> int:
         ok("空文件返回 True", pm.truncate_log_file(empty) is True)
         ok("不存在的文件返回 True", pm.truncate_log_file(tmp / "nope.log") is True)
 
+        print("[4b] 并发 truncate 必须串行（否则后写的那份留下一段尾巴）")
+        # 「读尾部 → 重写」不是原子的：两个 truncate 交错时，后写的那份不会把文件
+        # 截到自己的长度，先写那份的尾巴就成了「行首被吃掉」的碎片。
+        # 这里**不测会不会出碎片**（概率型，跑几次才复现一次），而是直接测串行化本身：
+        # 把 read_text 换成会停 50ms 的版本，数「同时有几个在读」。
+        ok("有 _TRUNCATE_LOCK", hasattr(pm, "_TRUNCATE_LOCK"))
+        conc = {"cur": 0, "max": 0}
+        _orig_read = Path.read_text
+
+        def _slow_read(self, *a, **k):  # noqa: ANN001
+            conc["cur"] += 1
+            conc["max"] = max(conc["max"], conc["cur"])
+            try:
+                import time as _t
+                _t.sleep(0.05)
+                return _orig_read(self, *a, **k)
+            finally:
+                conc["cur"] -= 1
+
+        cc = tmp / "concurrent.log"
+        cc.write_text("\n".join(f"line {i}" for i in range(500)) + "\n", encoding="utf-8")
+        Path.read_text = _slow_read  # type: ignore[method-assign]
+        try:
+            import threading as _thr
+            workers = [_thr.Thread(target=lambda: pm.truncate_log_file(
+                cc, max_lines=20, max_bytes=2000)) for _ in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+        finally:
+            Path.read_text = _orig_read  # type: ignore[method-assign]
+        ok("同时最多只有 1 个 truncate 在跑", conc["max"] == 1, conc["max"])
+        ok("4 个并发调用后文件没被写坏",
+           cc.read_text(encoding="utf-8").count("\n") == 20,
+           cc.read_text(encoding="utf-8").count("\n"))
+
         print("[5] 父子进程的句柄顺序：Popen → 关句柄 → 记 PID")
         # **按 AST 取行号，不做字面量匹配**：这一行后来从
         # `_pidfile(room_id).write_text(str(proc.pid))` 换成了
